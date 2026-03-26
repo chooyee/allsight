@@ -1,0 +1,166 @@
+:root {
+  color-scheme: dark;
+  --surface-strong: rgba(44, 34, 50, 0.78);
+  --surface-soft: rgba(255, 255, 255, 0.045);
+  --surface-softer: rgba(255, 255, 255, 0.03);
+  --line-soft: rgba(200, 191, 208, 0.14);
+  --line-bright: rgba(124, 240, 215, 0.28);
+  --text-dim: rgba(200, 191, 208, 0.74);
+}
+
+body {
+  margin: 0;
+  background:
+    radial-gradient(circle at 14% 18%, rgba(124, 240, 215, 0.16), transparent 22%),
+    radial-gradient(circle at 82% 16%, rgba(255, 122, 89, 0.16), transparent 18%),
+    radial-gradient(circle at 72% 80%, rgba(241, 207, 106, 0.12), transparent 26%),
+    linear-gradient(140deg, #0d0a11 0%, #17131c 44%, #241d29 100%);
+  font-family: "Space Grotesk", sans-serif;
+  color: #fff;
+}
+
+input,
+textarea,
+select,
+button {
+  color: inherit;
+}
+
+input::placeholder,
+textarea::placeholder {
+  color: rgba(200, 191, 208, 0.4);
+}
+
+textarea {
+  resize: vertical;
+}
+
+pre {
+  margin: 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.scrollbar-thin::-webkit-scrollbar,
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(124, 240, 215, 0.28);
+  border-radius: 999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(124, 240, 215, 0.4);
+}
+
+.cortex-field::before,
+.cortex-field::after {
+  content: "";
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+}
+
+.cortex-field::before {
+  background-image:
+    linear-gradient(rgba(124, 240, 215, 0.05) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(241, 207, 106, 0.04) 1px, transparent 1px),
+    radial-gradient(circle at center, rgba(255, 255, 255, 0.03) 0, rgba(255, 255, 255, 0) 58%);
+  background-size: 48px 48px, 48px 48px, 100% 100%;
+  mask-image: linear-gradient(to bottom, rgba(0, 0, 0, 0.85), transparent 92%);
+  opacity: 0.8;
+  z-index: -2;
+}
+
+.cortex-field::after {
+  background:
+    radial-gradient(circle at 50% 0%, rgba(255, 255, 255, 0.05), transparent 42%),
+    linear-gradient(180deg, rgba(124, 240, 215, 0.03), transparent 35%, rgba(255, 122, 89, 0.04));
+  opacity: 0.88;
+  z-index: -1;
+}
+
+.panel-shell {
+  background:
+    linear-gradient(180deg, rgba(31, 24, 36, 0.92), rgba(21, 17, 26, 0.84)),
+    rgba(21, 17, 26, 0.82);
+  border: 1px solid rgba(200, 191, 208, 0.14);
+  box-shadow: 0 0 0 1px rgba(124, 240, 215, 0.08), 0 28px 90px rgba(0, 0, 0, 0.48);
+  backdrop-filter: blur(22px);
+}
+
+.scanlines {
+  background-image:
+    linear-gradient(to bottom, rgba(255, 255, 255, 0.022) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(124, 240, 215, 0.035), transparent 28%, rgba(241, 207, 106, 0.03));
+  background-size: 100% 5px, 100% 100%;
+}
+
+.cortex-card {
+  border: 1px solid var(--line-soft);
+  background: linear-gradient(180deg, rgba(53, 41, 58, 0.54), rgba(255, 255, 255, 0.03));
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.03);
+}
+
+.cortex-card-hover {
+  transition: border-color 180ms ease, background 180ms ease, transform 180ms ease, box-shadow 180ms ease;
+}
+
+.cortex-card-hover:hover {
+  transform: translateY(-1px);
+  border-color: rgba(124, 240, 215, 0.24);
+  background: linear-gradient(180deg, rgba(64, 49, 70, 0.62), rgba(255, 255, 255, 0.045));
+}
+
+.cortex-input {
+  border: 1px solid rgba(200, 191, 208, 0.14);
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.045), rgba(255, 255, 255, 0.03));
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.03);
+}
+
+.cortex-input:focus {
+  border-color: rgba(124, 240, 215, 0.34);
+  box-shadow: 0 0 0 3px rgba(124, 240, 215, 0.08);
+}
+
+.cortex-action {
+  border-radius: 1rem;
+  border: 1px solid rgba(200, 191, 208, 0.14);
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.045), rgba(255, 255, 255, 0.025));
+  transition: border-color 180ms ease, background 180ms ease, color 180ms ease, transform 180ms ease;
+}
+
+.cortex-action:hover {
+  transform: translateY(-1px);
+  border-color: rgba(124, 240, 215, 0.22);
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.06), rgba(255, 255, 255, 0.03));
+}
+
+.graph-stage {
+  position: relative;
+  overflow: hidden;
+  border: 1px solid rgba(200, 191, 208, 0.12);
+  background:
+    radial-gradient(circle at 18% 18%, rgba(124, 240, 215, 0.12), transparent 24%),
+    radial-gradient(circle at 82% 22%, rgba(255, 122, 89, 0.1), transparent 18%),
+    linear-gradient(180deg, rgba(255, 255, 255, 0.035), rgba(255, 255, 255, 0.015));
+}
+
+.graph-stage::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background-image:
+    linear-gradient(rgba(124, 240, 215, 0.04) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(241, 207, 106, 0.04) 1px, transparent 1px);
+  background-size: 28px 28px;
+  opacity: 0.7;
+  pointer-events: none;
+}

@@ -1,0 +1,8 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(find /d/Users/LeeChooYee/repo/jsrepo/allsight/vault -type f -exec wc -l {} +)",
+      "Bash(du -h /d/Users/LeeChooYee/repo/jsrepo/allsight/vault/banks/maybank/*)"
+    ]
+  }
+}

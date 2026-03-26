@@ -1,0 +1,389 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>AllSight Basel Desk</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Sora:wght@500;600;700;800&family=Space+Grotesk:wght@400;500;700&family=IBM+Plex+Mono:wght@400;500&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      window.tailwind = window.tailwind || {};
+      window.tailwind.config = {
+        theme: {
+          extend: {
+            fontFamily: {
+              display: ["Sora", "sans-serif"],
+              sans: ["Space Grotesk", "sans-serif"],
+              mono: ["IBM Plex Mono", "monospace"]
+            },
+            colors: {
+              night: "#141017",
+              dusk: "#211a27",
+              panel: "rgba(21, 17, 26, 0.82)",
+              cyan: "#7cf0d7",
+              acid: "#f1cf6a",
+              flare: "#ff7a59",
+              mist: "#c8bfd0",
+              line: "rgba(200, 191, 208, 0.16)"
+            },
+            boxShadow: {
+              glow: "0 0 0 1px rgba(124, 240, 215, 0.18), 0 28px 72px rgba(0, 0, 0, 0.5)",
+              neon: "0 0 38px rgba(124, 240, 215, 0.14)"
+            },
+            keyframes: {
+              drift: {
+                "0%, 100%": { transform: "translate3d(0, 0, 0) scale(1)" },
+                "50%": { transform: "translate3d(0, -10px, 0) scale(1.01)" }
+              },
+              reveal: {
+                "0%": { opacity: 0, transform: "translateY(22px)" },
+                "100%": { opacity: 1, transform: "translateY(0)" }
+              },
+              pulseLine: {
+                "0%, 100%": { opacity: 0.35 },
+                "50%": { opacity: 1 }
+              }
+            },
+            animation: {
+              drift: "drift 9s ease-in-out infinite",
+              reveal: "reveal 0.7s ease-out both",
+              pulseLine: "pulseLine 2.6s ease-in-out infinite"
+            }
+          }
+        }
+      };
+    </script>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <link rel="stylesheet" href="/assets/styles.css" />
+  </head>
+  <body class="cortex-field min-h-screen font-sans text-white antialiased">
+    <div class="relative isolate overflow-hidden">
+      <div class="absolute left-[8%] top-16 h-52 w-52 rounded-full bg-cyan/10 blur-3xl animate-drift"></div>
+      <div class="absolute right-[10%] top-44 h-56 w-56 rounded-full bg-flare/10 blur-3xl animate-drift"></div>
+      <div class="relative mx-auto flex min-h-screen w-full max-w-[1600px] flex-col gap-6 px-4 py-6 lg:px-8 lg:py-8">
+        
+        <header class="panel-shell scanlines animate-reveal overflow-hidden rounded-[2rem]">
+          <div class="grid gap-8 px-6 py-7 lg:grid-cols-[1.15fr_0.85fr] lg:px-10 lg:py-10">
+            <div class="space-y-6">
+              <div class="inline-flex items-center gap-3 rounded-full border border-cyan/20 bg-white/5 px-4 py-2 font-mono text-[11px] font-semibold uppercase tracking-[0.28em] text-cyan">
+                <span class="h-2 w-2 rounded-full bg-cyan animate-pulseLine"></span>
+                AllSight Supervisory Intelligence
+              </div>
+              <div class="space-y-4">
+                <p class="font-mono text-[11px] uppercase tracking-[0.28em] text-mist/70">Basel surveillance desk</p>
+                <h1 class="max-w-4xl font-display text-4xl leading-none tracking-[0.04em] text-white sm:text-5xl lg:text-7xl">
+                  Graph-native supervision for borrower stress, sector spillovers, and cross-bank contagion.
+                </h1>
+                <p class="max-w-3xl text-base leading-7 text-mist sm:text-lg">
+                  Launch crawls, inspect the live Kuzu exposure graph, ingest material articles, and interrogate Kuzu plus LanceDB through an analyst-grade LLM chat tuned for Basel-style supervisory work.
+                </p>
+              </div>
+              <div class="flex flex-col gap-3 sm:flex-row sm:items-center mt-6">
+                <button id="heroRefreshButton" type="button" class="cortex-action px-6 py-3 font-mono text-[11px] uppercase tracking-[0.22em] text-cyan transition hover:bg-white/5">
+                  Refresh intelligence
+                </button>
+                <p class="text-sm text-mist/70">
+                  Live totals, graph state, crawl status, and analyst chat all update from the active backend.
+                </p>
+              </div>
+            </div>
+            <div class="cortex-card rounded-[1.75rem] p-5">
+              <div class="mb-4 flex items-center justify-between">
+                <div>
+                  <p class="font-mono text-[11px] uppercase tracking-[0.28em] text-mist/70">Control sheet</p>
+                  <h2 class="mt-2 text-xl font-semibold text-white">Portfolio posture</h2>
+                </div>
+                <div class="rounded-full border border-cyan/25 bg-cyan/10 px-3 py-1 font-mono text-[11px] font-semibold uppercase tracking-[0.24em] text-cyan">
+                  Live
+                </div>
+              </div>
+              <div id="topStats" class="grid gap-3 sm:grid-cols-2"></div>
+            </div>
+          </div>
+        </header>
+
+        <main class="grid gap-6">
+          <section class="panel-shell scanlines animate-reveal rounded-[2rem] px-5 py-5 sm:px-6 [animation-delay:120ms]">
+            <div class="mb-5 flex flex-col gap-2 sm:flex-row sm:items-end sm:justify-between">
+              <div>
+                <p class="font-mono text-[11px] uppercase tracking-[0.28em] text-mist/70">Supervisory perimeter</p>
+                <h2 class="mt-2 text-2xl font-semibold text-white">System footprint across banks, sectors, news, and impacts</h2>
+              </div>
+              <p class="max-w-xl text-sm leading-6 text-mist/80">
+                The summary strip below mirrors the current graph state and is meant to surface supervisory scale before drilling into specific institutions or borrower clusters.
+              </p>
+            </div>
+            <div id="summaryMetrics" class="grid gap-3 md:grid-cols-3 xl:grid-cols-6"></div>
+          </section>
+
+          <section class="grid gap-6 xl:grid-cols-[1.1fr_0.9fr]">
+            <section class="panel-shell scanlines animate-reveal rounded-[2rem] px-5 py-5 sm:px-6 [animation-delay:220ms]">
+              <div class="mb-6 flex flex-col gap-2 sm:flex-row sm:items-end sm:justify-between">
+                <div>
+                  <p class="font-mono text-[11px] uppercase tracking-[0.28em] text-mist/70">Mission control</p>
+                  <h2 class="mt-2 text-2xl font-semibold text-white">News crawl orchestration</h2>
+                </div>
+                <div class="cortex-card rounded-2xl px-4 py-3">
+                  <p class="font-mono text-[11px] uppercase tracking-[0.28em] text-mist/70">Current crawl state</p>
+                  <strong id="crawlStateBadge" class="mt-2 inline-flex rounded-full border border-acid/25 bg-acid/10 px-3 py-1 font-mono text-[11px] uppercase tracking-[0.24em] text-acid">idle</strong>
+                </div>
+              </div>
+              <div class="mb-5 grid gap-2 text-sm text-mist/70">
+                <span class="block font-mono text-[11px] uppercase tracking-[0.24em]">Crawl mode</span>
+                <div class="flex gap-2">
+                  <button type="button" id="modeRisk" class="crawl-mode-btn rounded-full border border-cyan/40 bg-cyan/15 px-5 py-2 font-mono text-[11px] uppercase tracking-[0.18em] text-cyan transition hover:bg-cyan/25" data-mode="risk">Risk-based</button>
+                  <button type="button" id="modeOsint" class="crawl-mode-btn rounded-full border border-line bg-white/5 px-5 py-2 font-mono text-[11px] uppercase tracking-[0.18em] text-mist/70 transition hover:bg-white/10" data-mode="osint">OSINT</button>
+                </div>
+              </div>
+              <form id="crawlForm" class="grid gap-5">
+                <div id="osintFields" class="hidden">
+                  <label class="grid gap-2 text-sm text-mist/70">
+                    <span class="block font-mono text-[11px] uppercase tracking-[0.24em]">Target bank</span>
+                    <input type="text" name="targetBank" placeholder="e.g. Maybank" class="cortex-input w-full rounded-2xl px-4 py-3 text-sm text-white outline-none transition placeholder:text-mist/40" />
+                  </label>
+                </div>
+                <label class="grid gap-2 text-sm text-mist/70">
+                  <span class="block font-mono text-[11px] uppercase tracking-[0.24em]">Start URLs</span>
+                  <textarea name="startUrls" rows="3" placeholder="https://theedgemarkets.com" class="cortex-input w-full rounded-2xl px-4 py-3 text-sm text-white outline-none transition placeholder:text-mist/40"></textarea>
+                </label>
+                <div class="grid gap-4 md:grid-cols-2">
+                  <label class="grid gap-2 text-sm text-mist/70">
+                    <span class="block font-mono text-[11px] uppercase tracking-[0.24em]">Max steps</span>
+                    <input type="number" name="maxSteps" min="1" max="50" value="12" class="cortex-input w-full rounded-2xl px-4 py-3 text-sm text-white outline-none transition placeholder:text-mist/40" />
+                  </label>
+                  <label class="grid gap-2 text-sm text-mist/70">
+                    <span class="block font-mono text-[11px] uppercase tracking-[0.24em]">Delay ms</span>
+                    <input type="number" name="delayMs" min="0" step="100" value="800" class="cortex-input w-full rounded-2xl px-4 py-3 text-sm text-white outline-none transition placeholder:text-mist/40" />
+                  </label>
+                </div>
+                <div id="riskFields">
+                  <div class="grid gap-2 text-sm text-mist/70">
+                    <span class="block font-mono text-[11px] uppercase tracking-[0.24em]">Region focus</span>
+                    <div class="flex flex-wrap gap-4">
+                      <label class="flex items-center gap-2 cursor-pointer text-white">
+                        <input type="checkbox" name="region_focus" value="Malaysia" checked class="accent-cyan" />
+                        Malaysia
+                      </label>
+                      <label class="flex items-center gap-2 cursor-pointer text-white">
+                        <input type="checkbox" name="region_focus" value="Singapore" checked class="accent-cyan" />
+                        Singapore
+                      </label>
+                      <label class="flex items-center gap-2 cursor-pointer text-white">
+                        <input type="checkbox" name="region_focus" value="Indonesia" checked class="accent-cyan" />
+                        Indonesia
+                      </label>
+                    </div>
+                  </div>
+                </div>
+                <div class="flex flex-col gap-3 lg:flex-row lg:items-center mt-2">
+                  <button type="submit" id="crawlSubmitBtn" class="cortex-action px-6 py-3 font-mono text-[11px] uppercase tracking-[0.22em] text-cyan transition hover:bg-white/5">Start crawl</button>
+                  <button id="refreshCrawlButton" type="button" class="cortex-action px-6 py-3 font-mono text-[11px] uppercase tracking-[0.22em] text-mist transition hover:bg-white/5">Refresh status</button>
+                  <p id="crawlStatus" class="min-h-[1.5rem] font-mono text-xs uppercase tracking-[0.16em] text-mist/70"></p>
+                </div>
+              </form>
+              <div class="mt-6 grid gap-4 lg:grid-cols-2">
+                <section class="cortex-card rounded-[1.5rem] p-4">
+                  <div class="mb-3 flex items-center justify-between">
+                    <h3 class="text-lg font-semibold text-white">Recent crawl log</h3>
+                    <span class="font-mono text-[11px] uppercase tracking-[0.28em] text-mist/70">Steps</span>
+                  </div>
+                  <div id="crawlLog" class="grid gap-3"></div>
+                </section>
+                <section class="cortex-card rounded-[1.5rem] p-4">
+                  <div class="mb-3 flex items-center justify-between">
+                    <h3 id="crawlOutputTitle" class="text-lg font-semibold text-white">Generated alerts</h3>
+                    <span class="font-mono text-[11px] uppercase tracking-[0.28em] text-mist/70">Output</span>
+                  </div>
+                  <div id="crawlAlerts" class="grid gap-3"></div>
+                </section>
+              </div>
+            </section>
+
+            <section class="panel-shell scanlines animate-reveal rounded-[2rem] px-5 py-5 sm:px-6 [animation-delay:320ms]">
+              <div class="mb-6 flex flex-col gap-2 sm:flex-row sm:items-end sm:justify-between">
+                <div>
+                  <p class="font-mono text-[11px] uppercase tracking-[0.28em] text-mist/70">Case intake</p>
+                  <h2 class="mt-2 text-2xl font-semibold text-white">Manual article ingest</h2>
+                </div>
+                <p class="max-w-sm text-sm leading-6 text-mist/80">
+                  Push a material article into the graph and vector store to update exposures, impacts, and similarity search in one pass.
+                </p>
+              </div>
+              <form id="newsForm" class="grid gap-4">
+                <div class="grid gap-4 md:grid-cols-2">
+                  <label class="grid gap-2 text-sm text-mist/70">
+                    <span class="block font-mono text-[11px] uppercase tracking-[0.24em]">Title</span>
+                    <input type="text" name="title" required class="cortex-input w-full rounded-2xl px-4 py-3 text-sm text-white outline-none transition placeholder:text-mist/40" />
+                  </label>
+                  <label class="grid gap-2 text-sm text-mist/70">
+                    <span class="block font-mono text-[11px] uppercase tracking-[0.24em]">Source</span>
+                    <input type="text" name="source" required class="cortex-input w-full rounded-2xl px-4 py-3 text-sm text-white outline-none transition placeholder:text-mist/40" />
+                  </label>
+                  <label class="grid gap-2 text-sm text-mist/70">
+                    <span class="block font-mono text-[11px] uppercase tracking-[0.24em]">Date</span>
+                    <input type="date" name="date" required class="cortex-input w-full rounded-2xl px-4 py-3 text-sm text-white outline-none transition placeholder:text-mist/40" />
+                  </label>
+                  <label class="grid gap-2 text-sm text-mist/70">
+                    <span class="block font-mono text-[11px] uppercase tracking-[0.24em]">URL</span>
+                    <input type="url" name="url" required class="cortex-input w-full rounded-2xl px-4 py-3 text-sm text-white outline-none transition placeholder:text-mist/40" />
+                  </label>
+                </div>
+                <label class="grid gap-2 text-sm text-mist/70">
+                  <span class="block font-mono text-[11px] uppercase tracking-[0.24em]">Sentiment score</span>
+                  <input type="number" name="sentiment_score" min="-1" max="1" step="0.1" placeholder="-0.5" class="cortex-input w-full rounded-2xl px-4 py-3 text-sm text-white outline-none transition placeholder:text-mist/40" />
+                </label>
+                <label class="grid gap-2 text-sm text-mist/70">
+                  <span class="block font-mono text-[11px] uppercase tracking-[0.24em]">Article body</span>
+                  <textarea name="body" rows="10" required class="scrollbar-thin cortex-input w-full rounded-2xl px-4 py-3 text-sm text-white outline-none transition placeholder:text-mist/40"></textarea>
+                </label>
+                <div class="flex flex-col gap-3 lg:flex-row lg:items-center mt-2">
+                  <button type="submit" class="cortex-action px-6 py-3 font-mono text-[11px] uppercase tracking-[0.22em] text-flare transition hover:bg-white/5">Ingest article</button>
+                  <p id="newsStatus" class="min-h-[1.5rem] font-mono text-xs uppercase tracking-[0.16em] text-mist/70"></p>
+                </div>
+              </form>
+            </section>
+          </section>
+
+          <section class="panel-shell scanlines animate-reveal rounded-[2rem] px-5 py-5 sm:px-6 [animation-delay:380ms]">
+            <div class="mb-6 flex flex-col gap-3 lg:flex-row lg:items-end lg:justify-between">
+              <div>
+                <p class="font-mono text-[11px] uppercase tracking-[0.28em] text-mist/70">Graph intelligence</p>
+                <h2 class="mt-2 text-2xl font-semibold text-white">Cytoscape investigation graph</h2>
+              </div>
+              <div class="flex flex-wrap gap-3">
+                <button id="fitGraphButton" type="button" class="cortex-action px-6 py-3 font-mono text-[11px] uppercase tracking-[0.22em] text-mist transition hover:bg-white/5">Fit graph</button>
+                <button id="refreshDashboardButton" type="button" class="cortex-action px-6 py-3 font-mono text-[11px] uppercase tracking-[0.22em] text-cyan transition hover:bg-white/5">Reload graph</button>
+              </div>
+            </div>
+            <div class="grid gap-5 xl:grid-cols-[1.35fr_0.65fr]">
+              <div class="cortex-card rounded-[1.75rem] p-4">
+                <div id="cyGraph" class="graph-stage min-h-[42rem] rounded-[1.4rem]" aria-label="AllSight Cytoscape graph"></div>
+              </div>
+              <aside class="grid gap-4">
+                <section class="cortex-card rounded-[1.5rem] p-4">
+                  <div class="mb-3 flex items-center justify-between">
+                    <h3 class="text-xl font-semibold text-white">Selected node</h3>
+                    <span class="font-mono text-[11px] uppercase tracking-[0.28em] text-mist/70">Inspector</span>
+                  </div>
+                  <div id="nodeInspector" class="grid gap-3 text-sm text-mist"></div>
+                </section>
+                <section class="cortex-card rounded-[1.5rem] p-4">
+                  <div class="mb-4">
+                    <p class="font-mono text-[11px] uppercase tracking-[0.28em] text-mist/70">Rapid brief</p>
+                    <h3 class="mt-2 text-xl font-semibold text-white">Investigation draft</h3>
+                  </div>
+                  <form id="investigationForm" class="grid gap-4">
+                    <label class="grid gap-2 text-sm text-mist/70">
+                      <span class="block font-mono text-[11px] uppercase tracking-[0.24em]">Article title</span>
+                      <input type="text" name="title" placeholder="Construction borrower under pressure" required class="cortex-input w-full rounded-2xl px-4 py-3 text-sm text-white outline-none transition placeholder:text-mist/40" />
+                    </label>
+                    <label class="grid gap-2 text-sm text-mist/70">
+                      <span class="block font-mono text-[11px] uppercase tracking-[0.24em]">Article body</span>
+                      <textarea name="body" rows="6" required class="scrollbar-thin cortex-input w-full rounded-2xl px-4 py-3 text-sm text-white outline-none transition placeholder:text-mist/40"></textarea>
+                    </label>
+                    <div class="flex flex-col gap-3 lg:flex-row lg:items-center">
+                      <button type="submit" class="cortex-action px-6 py-3 font-mono text-[11px] uppercase tracking-[0.22em] text-acid transition hover:bg-white/5">Run investigation</button>
+                      <p id="investigationStatus" class="min-h-[1.5rem] font-mono text-xs uppercase tracking-[0.16em] text-mist/70"></p>
+                    </div>
+                  </form>
+                  <div id="investigationResult" class="mt-4 grid gap-3 text-sm text-mist"></div>
+                </section>
+              </aside>
+            </div>
+          </section>
+
+          <section class="panel-shell scanlines animate-reveal rounded-[2rem] border-cyan/30 px-5 py-5 sm:px-6 shadow-glow [animation-delay:440ms]">
+            <div class="mb-6 flex flex-col gap-3 lg:flex-row lg:items-end lg:justify-between">
+              <div>
+                <div class="mb-3 inline-flex items-center gap-3 rounded-full border border-cyan/20 bg-cyan/10 px-4 py-2 font-mono text-[11px] font-semibold uppercase tracking-[0.28em] text-cyan">
+                  <span class="h-2 w-2 rounded-full bg-cyan animate-pulseLine"></span>
+                  Analyst Chat
+                </div>
+                <h2 class="text-2xl font-semibold text-white">LLM chat over Kuzu and LanceDB</h2>
+                <p class="mt-1 text-sm text-mist/80">Ask questions about borrowers, sectors, exposures, or news articles.</p>
+              </div>
+              <div class="flex flex-wrap gap-2" id="chatPromptChips">
+                <button type="button" data-prompt="Which borrowers appear most exposed across multiple banks?" class="rounded-full border border-cyan/40 bg-cyan/10 px-4 py-2 font-mono text-[10px] uppercase tracking-[0.18em] text-cyan transition hover:bg-cyan/20">Cross-bank overlap</button>
+                <button type="button" data-prompt="Summarize recent construction risk signals and the affected banks." class="rounded-full border border-acid/40 bg-acid/10 px-4 py-2 font-mono text-[10px] uppercase tracking-[0.18em] text-acid transition hover:bg-acid/20">Construction signals</button>
+                <button type="button" data-prompt="What does the graph show about Company X and related news?" class="rounded-full border border-flare/40 bg-flare/10 px-4 py-2 font-mono text-[10px] uppercase tracking-[0.18em] text-flare transition hover:bg-flare/20">Company X</button>
+              </div>
+            </div>
+            <div class="grid gap-5 xl:grid-cols-[1.05fr_0.95fr]">
+              <div class="flex flex-col overflow-hidden rounded-[1.75rem] border border-cyan/20 bg-dusk/50 p-4" style="height:38rem">
+                <div id="chatTranscript" class="scrollbar-thin min-h-0 flex-1 space-y-4 overflow-y-auto rounded-2xl bg-night/50 p-4 text-sm text-mist"></div>
+                <form id="chatForm" class="mt-4 shrink-0 grid gap-3">
+                  <textarea id="chatInput" name="message" rows="2" placeholder="Ask about a borrower, sector, or article..." class="scrollbar-thin cortex-input w-full rounded-2xl px-4 py-3 text-sm text-white outline-none transition focus:border-cyan/40 focus:ring-2 focus:ring-cyan/25 placeholder:text-mist/40"></textarea>
+                  <div class="flex items-center gap-3">
+                    <button type="submit" class="inline-flex items-center justify-center gap-2 rounded-xl bg-cyan px-6 py-3 font-mono text-[11px] font-semibold uppercase tracking-[0.22em] text-night shadow-neon transition hover:bg-white hover:text-night">
+                      <svg class="h-4 w-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13 7l5 5m0 0l-5 5m5-5H6"/></svg>
+                      Send
+                    </button>
+                    <p id="chatStatus" class="min-h-[1.5rem] font-mono text-xs uppercase tracking-[0.16em] text-mist/70"></p>
+                  </div>
+                </form>
+              </div>
+              <div class="grid gap-4 xl:auto-rows-min">
+                <section class="cortex-card overflow-hidden rounded-[1.5rem] p-4">
+                  <div class="mb-3 flex items-center justify-between">
+                    <h3 class="text-xl font-semibold text-white">Kuzu evidence</h3>
+                    <span class="font-mono text-[11px] uppercase tracking-[0.28em] text-mist/70">Graph</span>
+                  </div>
+                  <div id="chatKuzuEvidence" class="scrollbar-thin grid gap-3 text-sm text-mist" style="max-height:14rem;overflow-y:auto"></div>
+                </section>
+                <section class="cortex-card overflow-hidden rounded-[1.5rem] p-4">
+                  <div class="mb-3 flex items-center justify-between">
+                    <h3 class="text-xl font-semibold text-white">LanceDB evidence</h3>
+                    <span class="font-mono text-[11px] uppercase tracking-[0.28em] text-mist/70">Vector store</span>
+                  </div>
+                  <div id="chatLanceEvidence" class="scrollbar-thin grid gap-3 text-sm text-mist" style="max-height:14rem;overflow-y:auto"></div>
+                </section>
+              </div>
+            </div>
+          </section>
+
+          <section class="panel-shell scanlines animate-reveal rounded-[2rem] px-5 py-5 sm:px-6 [animation-delay:480ms]">
+            <div class="mb-6 flex flex-col gap-2 sm:flex-row sm:items-end sm:justify-between">
+              <div>
+                <p class="font-mono text-[11px] uppercase tracking-[0.28em] text-mist/70">Supervisory watchlist</p>
+                <h2 class="mt-2 text-2xl font-semibold text-white">Recent impacts, banks, and news</h2>
+              </div>
+              <p class="max-w-xl text-sm leading-6 text-mist/80">
+                Use the watchlist to compare active bank dossiers, recent news events, and latest impact assessments without leaving the main desk.
+              </p>
+            </div>
+            <div class="grid gap-4 xl:grid-cols-3">
+              <section class="cortex-card rounded-[1.5rem] p-4">
+                <div class="mb-3 flex items-center justify-between">
+                  <h3 class="text-xl font-semibold text-white">Bank view</h3>
+                  <span class="font-mono text-[11px] uppercase tracking-[0.28em] text-mist/70">Vault</span>
+                </div>
+                <div id="bankCards" class="grid gap-3 text-sm text-mist"></div>
+              </section>
+              <section class="cortex-card rounded-[1.5rem] p-4">
+                <div class="mb-3 flex items-center justify-between">
+                  <h3 class="text-xl font-semibold text-white">Recent news</h3>
+                  <span class="font-mono text-[11px] uppercase tracking-[0.28em] text-mist/70">Graph</span>
+                </div>
+                <div id="recentNews" class="grid gap-3 text-sm text-mist"></div>
+              </section>
+              <section class="cortex-card rounded-[1.5rem] p-4">
+                <div class="mb-3 flex items-center justify-between">
+                  <h3 class="text-xl font-semibold text-white">Recent impacts</h3>
+                  <span class="font-mono text-[11px] uppercase tracking-[0.28em] text-mist/70">Assessment</span>
+                </div>
+                <div id="recentImpacts" class="grid gap-3 text-sm text-mist"></div>
+              </section>
+            </div>
+          </section>
+        </main>
+      </div>
+    </div>
+
+    <script src="https://unpkg.com/cytoscape@3.30.2/dist/cytoscape.min.js"></script>
+    <script type="module" src="/assets/app.js"></script>
+  </body>
+</html>

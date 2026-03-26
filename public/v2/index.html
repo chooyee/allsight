@@ -1,0 +1,67 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>AllSight v2 — Causation Canvas</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Sora:wght@500;600;700;800&family=Space+Grotesk:wght@400;500;700&family=IBM+Plex+Mono:wght@400;500&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      window.tailwind = window.tailwind || {};
+      window.tailwind.config = {
+        theme: {
+          extend: {
+            fontFamily: {
+              display: ["Sora", "sans-serif"],
+              sans: ["Space Grotesk", "sans-serif"],
+              mono: ["IBM Plex Mono", "monospace"]
+            },
+            colors: {
+              night: "#141017",
+              dusk: "#211a27",
+              panel: "rgba(21, 17, 26, 0.82)",
+              cyan: "#7cf0d7",
+              acid: "#f1cf6a",
+              flare: "#ff7a59",
+              mist: "#c8bfd0",
+              line: "rgba(200, 191, 208, 0.16)"
+            },
+            boxShadow: {
+              glow: "0 0 0 1px rgba(124, 240, 215, 0.18), 0 28px 72px rgba(0, 0, 0, 0.5)",
+              neon: "0 0 38px rgba(124, 240, 215, 0.14)"
+            }
+          }
+        }
+      };
+    </script>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <link rel="stylesheet" href="/v2/styles.css" />
+  </head>
+  <body class="cortex-field min-h-screen font-sans text-white antialiased">
+    <div class="flex min-h-screen">
+      <!-- Nav Rail -->
+      <nav id="navRail" class="nav-rail"></nav>
+
+      <!-- Main View Container -->
+      <main id="viewContainer" class="flex-1 min-w-0 overflow-y-auto p-6 lg:p-8"></main>
+
+      <!-- Detail Drawer -->
+      <aside id="detailDrawer" class="detail-drawer translate-x-full">
+        <div class="flex items-center justify-between p-4 border-b border-line">
+          <h3 id="drawerTitle" class="font-display text-lg text-white">Details</h3>
+          <button id="drawerClose" type="button" class="rounded-lg p-2 text-mist/70 hover:text-white hover:bg-white/5 transition">
+            <svg class="h-5 w-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"/></svg>
+          </button>
+        </div>
+        <div id="drawerContent" class="flex-1 overflow-y-auto p-4 scrollbar-thin"></div>
+      </aside>
+    </div>
+
+    <script src="https://unpkg.com/cytoscape@3.30.2/dist/cytoscape.min.js"></script>
+    <script type="module" src="/v2/app.js"></script>
+  </body>
+</html>

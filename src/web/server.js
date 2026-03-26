@@ -1,0 +1,386 @@
+import express from "express";
+import path from "path";
+import { fileURLToPath } from "url";
+import dotenv from "dotenv";
+import { bootstrapBank } from "../bootstrap/bootstrapBank.js";
+import { syncVaultToGraph } from "../bootstrap/syncVault.js";
+import { initGraph, closeGraph } from "../graph/graphClient.js";
+import { getGraphSnapshot, getNodeNeighborhood, runReadOnlyGraphQuery, getCausationChain, getRiskHeatmap, getEntityRelated, getNewsEventDetail, deleteAllNewsData } from "../graph/graphQueries.js";
+import { investigateArticle, investigateBorrower, runGraphRagAlertFlow } from "../rag/graphRag.js";
+import { evaluateRisk } from "../risk/riskEngine.js";
+import { getBankDetail, getDashboardSummary, getHeatmapSummary } from "./dashboardData.js";
+import { getCrawlJobStatus, startCrawlJob, getOsintJobStatus, startOsintJob } from "./crawlJobs.js";
+import { crawlLog, crawlWarn, crawlError } from "../utils/crawlLogger.js";
+import { chatWithGraph } from "./llmService.js";
+import { swaggerUi, swaggerSpec } from "./swagger.js";
+import { rebuildVaultViews } from "../projection/vaultProjector.js";
+
+dotenv.config();
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const publicDir = path.resolve(__dirname, "../../public");
+
+export function createApp() {
+  const app = express();
+
+  app.use(express.json({ limit: "1mb" }));
+  app.use(express.urlencoded({ extended: true }));
+  app.use(express.static(publicDir));
+
+function normalizeBootstrapPayload(payload) {
+  return {
+    bank_name: payload.bank_name,
+    sectors: (payload.sectors || []).map((sector) => ({
+      name: sector.name,
+      exposure: Number(sector.exposure),
+      risk_weight: sector.risk_weight == null || sector.risk_weight === "" ? 1 : Number(sector.risk_weight),
+      pillar3_reference: sector.pillar3_reference || undefined,
+    })),
+    borrowers: (payload.borrowers || []).map((borrower) => ({
+      name: borrower.name,
+      sector: borrower.sector,
+      exposure: Number(borrower.exposure),
+      facility_type: borrower.facility_type || undefined,
+      pillar3_reference: borrower.pillar3_reference || undefined,
+      risk_rating: borrower.risk_rating || undefined,
+      country: borrower.country || undefined,
+    })),
+  };
+}
+
+function validateBootstrapPayload(payload) {
+  if (!payload.bank_name || !payload.bank_name.trim()) {
+    return "bank_name is required";
+  }
+  if (!Array.isArray(payload.sectors) || payload.sectors.length === 0) {
+    return "at least one sector is required";
+  }
+  return null;
+}
+
+  app.use("/api-docs", swaggerUi.serve, swaggerUi.setup(swaggerSpec));
+
+  app.get("/api/health", async (_req, res) => {
+    await initGraph();
+    res.json({ ok: true, crawl: getCrawlJobStatus() });
+  });
+
+  app.get("/api/dashboard/summary", async (_req, res, next) => {
+  try {
+    await initGraph();
+    res.json(await getDashboardSummary());
+  } catch (error) {
+    next(error);
+  }
+  });
+
+  app.get("/api/dashboard/graph", async (_req, res, next) => {
+  try {
+    await initGraph();
+    res.json(await getGraphSnapshot());
+  } catch (error) {
+    next(error);
+  }
+  });
+
+  app.get("/api/dashboard/banks/:bankName", async (req, res, next) => {
+  try {
+    await initGraph();
+    res.json(await getBankDetail(req.params.bankName));
+  } catch (error) {
+    next(error);
+  }
+  });
+
+  app.get("/api/dashboard/nodes/:nodeId", async (req, res, next) => {
+    try {
+      await initGraph();
+      res.json(await getNodeNeighborhood(req.params.nodeId));
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  app.post("/api/kuzu/query", async (req, res, next) => {
+    try {
+      await initGraph();
+      res.json({ rows: await runReadOnlyGraphQuery(req.body.query || "MATCH (n) RETURN n LIMIT 25") });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  app.post("/api/chat/graph", async (req, res, next) => {
+    try {
+      const message = String(req.body.message || "").trim();
+      if (!message) {
+        res.status(400).json({ error: "message is required" });
+        return;
+      }
+
+      await initGraph();
+      res.json(await chatWithGraph({ message, history: req.body.history || [] }));
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  app.get("/api/crawl/status", (_req, res) => {
+    res.json(getCrawlJobStatus());
+  });
+
+  app.post("/api/crawl/start", async (req, res, next) => {
+    try {
+      crawlLog("server", "POST /api/crawl/start — raw request body", req.body);
+      const startUrls = Array.isArray(req.body.startUrls) && req.body.startUrls.length > 0
+        ? req.body.startUrls
+        : ["https://theedgemarkets.com"];
+      const maxSteps = Number(req.body.maxSteps || 12);
+      const delayMs = Number(req.body.delayMs || 800);
+      crawlLog("server", "Resolved crawl config", { startUrls, maxSteps, delayMs });
+      const result = await startCrawlJob({ startUrls, maxSteps, delayMs });
+      crawlLog("server", "startCrawlJob returned (202 Accepted)", result);
+      res.status(202).json(result);
+    } catch (error) {
+      if (error.message.includes("already running")) {
+        crawlWarn("server", "Crawl rejected — job already running", error.message);
+        res.status(409).json({ error: error.message });
+        return;
+      }
+      crawlError("server", "Crawl start failed", { message: error.message, stack: error.stack });
+      next(error);
+    }
+  });
+
+  app.get("/api/osint/status", (_req, res) => {
+    res.json(getOsintJobStatus());
+  });
+
+  app.post("/api/osint/start", async (req, res, next) => {
+    try {
+      crawlLog("server", "POST /api/osint/start — raw request body", req.body);
+      const targetBank = String(req.body.targetBank || "").trim();
+      if (!targetBank) {
+        res.status(400).json({ error: "targetBank is required" });
+        return;
+      }
+      const startUrls = Array.isArray(req.body.startUrls) && req.body.startUrls.length > 0
+        ? req.body.startUrls
+        : ["https://theedgemarkets.com"];
+      const maxSteps = Number(req.body.maxSteps || 12);
+      const delayMs = Number(req.body.delayMs || 800);
+      crawlLog("server", "Resolved OSINT config", { targetBank, startUrls, maxSteps, delayMs });
+      const result = await startOsintJob({ targetBank, startUrls, maxSteps, delayMs });
+      res.status(202).json(result);
+    } catch (error) {
+      if (error.message.includes("already running")) {
+        res.status(409).json({ error: error.message });
+        return;
+      }
+      crawlError("server", "OSINT start failed", { message: error.message, stack: error.stack });
+      next(error);
+    }
+  });
+
+  app.post("/api/sync/vault-to-graph", async (_req, res, next) => {
+    try {
+      await initGraph();
+      const result = await syncVaultToGraph();
+      res.json({ ok: true, ...result });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  app.post("/api/projection/rebuild", async (_req, res, next) => {
+    try {
+      await initGraph();
+      const result = await rebuildVaultViews();
+      res.json({ ok: true, ...result });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  app.post("/api/bootstrap", async (req, res, next) => {
+  try {
+    const error = validateBootstrapPayload(req.body);
+    if (error) {
+      res.status(400).json({ error });
+      return;
+    }
+
+    const payload = normalizeBootstrapPayload(req.body);
+    await bootstrapBank(payload);
+    res.status(201).json({ ok: true, bank: payload.bank_name });
+  } catch (error) {
+    next(error);
+  }
+  });
+
+  app.post("/api/news/ingest", async (req, res, next) => {
+  try {
+    const article = {
+      title: req.body.title,
+      body: req.body.body,
+      source: req.body.source,
+      date: req.body.date,
+      url: req.body.url,
+      sentiment_score: req.body.sentiment_score == null || req.body.sentiment_score === ""
+        ? undefined
+        : Number(req.body.sentiment_score),
+    };
+
+    if (!article.title || !article.body || !article.source || !article.date || !article.url) {
+      res.status(400).json({ error: "title, body, source, date, and url are required" });
+      return;
+    }
+
+    const { ingestionResult, investigation } = await runGraphRagAlertFlow(article);
+    const alerts = await evaluateRisk(ingestionResult, article, investigation);
+
+    res.status(201).json({
+      ok: true,
+      ingestionResult,
+      investigation,
+      alerts,
+    });
+  } catch (error) {
+    next(error);
+  }
+  });
+
+  app.post("/api/investigations/article", async (req, res, next) => {
+  try {
+    const article = {
+      title: req.body.title,
+      body: req.body.body,
+      source: req.body.source || "manual-review",
+      date: req.body.date || new Date().toISOString().slice(0, 10),
+      url: req.body.url || "about:blank",
+    };
+
+    if (!article.title || !article.body) {
+      res.status(400).json({ error: "title and body are required" });
+      return;
+    }
+
+    res.json(await investigateArticle(article));
+  } catch (error) {
+    next(error);
+  }
+  });
+
+  app.get("/api/investigations/borrowers/:borrowerName", async (req, res, next) => {
+  try {
+    res.json(await investigateBorrower(req.params.borrowerName));
+  } catch (error) {
+    next(error);
+  }
+  });
+
+  // ── V2 API Routes ──
+
+  app.get("/api/v2/causation/:entityId", async (req, res, next) => {
+    try {
+      await initGraph();
+      res.json(await getCausationChain(req.params.entityId));
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  app.get("/api/v2/heatmap", async (_req, res, next) => {
+    try {
+      await initGraph();
+      res.json(await getHeatmapSummary());
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  app.get("/api/v2/related/:entityId", async (req, res, next) => {
+    try {
+      await initGraph();
+      res.json(await getEntityRelated(req.params.entityId));
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  app.get("/api/v2/news/:eventId", async (req, res, next) => {
+    try {
+      await initGraph();
+      const detail = await getNewsEventDetail(req.params.eventId);
+      if (!detail) return res.status(404).json({ error: "News event not found" });
+      res.json(detail);
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  app.post("/api/v2/news/reset", async (_req, res, next) => {
+    try {
+      await initGraph();
+      await deleteAllNewsData();
+      res.json({ ok: true, message: "All news data deleted from graph." });
+    } catch (error) {
+      next(error);
+    }
+  });
+
+  // V2 SPA catch-all
+  app.get("/v2*", (_req, res) => {
+    res.sendFile(path.join(publicDir, "v2", "index.html"));
+  });
+
+  app.get("*", (_req, res) => {
+    res.sendFile(path.join(publicDir, "index.html"));
+  });
+
+  app.use((error, _req, res, _next) => {
+    console.error(error);
+    res.status(500).json({ error: error.message || "Internal server error" });
+  });
+
+  return app;
+}
+
+let server = null;
+
+export async function startServer(port = Number(process.env.PORT || 3000)) {
+  const app = createApp();
+  await initGraph();
+  server = app.listen(port, () => {
+    console.log(`[web] AllSight UI running at http://localhost:${port}`);
+  });
+  return server;
+}
+
+const MODULE_PATH = fileURLToPath(import.meta.url);
+
+function isDirectExecution() {
+  return Boolean(process.argv[1]) && path.resolve(process.argv[1]) === MODULE_PATH;
+}
+
+async function shutdown() {
+  if (!server) {
+    await closeGraph();
+    process.exit(0);
+    return;
+  }
+  server.close(async () => {
+    await closeGraph();
+    process.exit(0);
+  });
+}
+
+process.on("SIGINT", shutdown);
+process.on("SIGTERM", shutdown);
+
+if (isDirectExecution()) {
+  startServer().catch((error) => {
+    console.error(error);
+    process.exit(1);
+  });
+}
