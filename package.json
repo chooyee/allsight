@@ -9,6 +9,7 @@
     "dev": "nodemon src/web/server.js",
     "demo": "node src/main.js",
     "bootstrap": "node src/bootstrap/bootstrapBank.js",
+    "bootstrap:central-bank": "node src/bootstrap/bootstrapCentralBankSectors.js",
     "crawl": "node .claude/skills/news-crawler/run.js",
     "project:vault": "node src/projection/runVaultProjection.js"
   },

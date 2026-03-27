@@ -102,6 +102,7 @@ const routes = {
   "#/entities": () => import("./views/entities.js"),
   "#/timeline": () => import("./views/timeline.js"),
   "#/risk": () => import("./views/risk.js"),
+  "#/macro": () => import("./views/macro.js"),
   "#/graph": () => import("./views/graph.js"),
   "#/ops": () => import("./views/ops.js"),
 };

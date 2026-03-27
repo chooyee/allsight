@@ -1,534 +1,713 @@
-import { query } from "./graphClient.js";
+import {
+  ensureTimeNodes,
+  initGraph,
+  linkArticleToEmbedding,
+  linkArticleToEntity,
+  linkEntityToEvent,
+  linkEventToArticle,
+  linkEventToMonth,
+  linkRiskToEntity,
+  linkRiskToEvent,
+  linkRiskToMonth,
+  normalizeMonthId,
+  query,
+  queryOne,
+  upsertArticle,
+  upsertEmbeddingPointer,
+  upsertEntity,
+  upsertEvent,
+  upsertRiskSignal,
+} from "./graphClient.js";
+import { RISK, slugify } from "../utils/config.js";
+import { namesReferToSameEntity } from "../utils/entityAliases.js";
+
+const READ_ONLY_WRITE_GUARD = /\b(CREATE|MERGE|DELETE|DETACH|SET|DROP|ALTER|REMOVE|COPY|LOAD|INSTALL|EXPORT|IMPORT)\b/i;
+const SEVERITY_SCORE = { low: 1, medium: 2, high: 3 };
 
 function slugArticleEntityName(name = "") {
-  return name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 30);
+  return slugify(name).slice(0, 30);
+}
+
+function parseMetrics(metrics) {
+  if (metrics == null || metrics === "") return {};
+  if (typeof metrics === "object") return metrics;
+
+  try {
+    return JSON.parse(metrics);
+  } catch {
+    return {};
+  }
+}
+
+function dedupeById(rows = [], key = "id") {
+  return [...new Map(rows.filter((row) => row?.[key]).map((row) => [row[key], row])).values()];
+}
+
+function toArray(value) {
+  return Array.isArray(value) ? value : [];
+}
+
+function normalizeSeverity(value) {
+  const severity = String(value || "medium").toLowerCase();
+  return SEVERITY_SCORE[severity] ? severity : "medium";
+}
+
+function severityToScore(value) {
+  return SEVERITY_SCORE[normalizeSeverity(value)] || SEVERITY_SCORE.medium;
+}
+
+function inMonthRange(monthId, from = "", to = "") {
+  if (!monthId) return true;
+  if (from && monthId < from) return false;
+  if (to && monthId > to) return false;
+  return true;
+}
+
+function average(values) {
+  if (!values.length) return 0;
+  return values.reduce((sum, value) => sum + value, 0) / values.length;
+}
+
+function makeNode(id, type, label, data = {}) {
+  return { id, type, label, data };
+}
+
+function makeEdge(source, target, type, data = {}) {
+  return {
+    id: `${type}:${source}->${target}`,
+    source,
+    target,
+    type,
+    data,
+  };
+}
+
+function inferRiskType(text = "") {
+  const normalized = String(text).toLowerCase();
+  if (/(capital|buffer|rwcr|cet1)/.test(normalized)) return "capital_pressure";
+  if (/(credit|default|npl|asset quality|downgrade)/.test(normalized)) return "credit_risk";
+  return "systemic_risk";
+}
+
+async function listArticles(limit = 50) {
+  return query(
+    `MATCH (a:Article)
+     RETURN a.id AS id, a.title AS title, a.source AS source,
+            a.published_at AS published_at, a.url AS url,
+            a.sentiment AS sentiment, a.created_at AS created_at
+     ORDER BY a.published_at DESC
+     LIMIT ${Number(limit)}`
+  );
+}
+
+async function listEntitiesInternal() {
+  const rows = await query(
+    `MATCH (e:Entity)
+     OPTIONAL MATCH (e)-[:IN_SECTOR]->(s:Sector)
+     RETURN e.id AS id, e.type AS type, e.name AS name, e.role AS role, e.sector AS sector, e.country AS country,
+            s.id AS sector_id, s.name AS sector_name
+     ORDER BY e.name ASC`
+  );
+
+  const entityMap = new Map();
+  for (const row of rows) {
+    const existing = entityMap.get(row.id) || {
+      id: row.id,
+      type: row.type,
+      name: row.name,
+      role: row.role,
+      sector: row.sector || "",
+      country: row.country || "",
+      sectors: [],
+    };
+
+    if (row.sector_id && !existing.sectors.some((sector) => sector.id === row.sector_id)) {
+      existing.sectors.push({ id: row.sector_id, name: row.sector_name });
+    }
+
+    entityMap.set(row.id, existing);
+  }
+
+  return [...entityMap.values()].sort((left, right) => left.name.localeCompare(right.name));
+}
+
+async function getArticleByRef(articleRef) {
+  if (!articleRef) return null;
+  return queryOne(
+    `MATCH (a:Article {id: $articleId})
+     RETURN a.id AS id, a.title AS title, a.source AS source, a.published_at AS published_at, a.url AS url, a.sentiment AS sentiment`,
+    { articleId: articleRef }
+  );
+}
+
+async function resolveEntity(entityRef) {
+  if (!entityRef) return null;
+  const entities = await listEntitiesInternal();
+  const normalized = String(entityRef).trim().toLowerCase();
+  return entities.find((entity) => entity.id === entityRef || entity.name.toLowerCase() === normalized || namesReferToSameEntity(entity.name, entityRef)) || null;
+}
+
+async function resolveSector(sectorRef) {
+  const sectors = await listSectors();
+  const normalized = String(sectorRef || "").trim().toLowerCase();
+  return sectors.find((sector) => sector.id === sectorRef || sector.name.toLowerCase() === normalized) || null;
+}
+
+async function ensureLegacyArticle(articleId, title = "", source = "", publishedAt = "") {
+  const resolvedArticleId = articleId || `article-legacy-${Date.now()}`;
+  await upsertArticle({
+    id: resolvedArticleId,
+    title: title || resolvedArticleId,
+    source,
+    publishedAt,
+    sentiment: 0,
+  });
+  return resolvedArticleId;
+}
+
+async function ensureLegacyEvent({ eventId, articleId, actorId, time, summary, type = "legacy_event" }) {
+  const resolvedEventId = eventId || `evt-legacy-${slugify(summary || actorId || "event")}-${Date.now()}`;
+  await upsertEvent({
+    id: resolvedEventId,
+    type,
+    actor: actorId,
+    metrics: {},
+    time,
+    summary,
+    articleId,
+  });
+  await linkEventToArticle(resolvedEventId, articleId);
+
+  if (actorId) {
+    await linkEntityToEvent(actorId, resolvedEventId);
+  }
+
+  const timeNodes = await ensureTimeNodes(time);
+  if (timeNodes?.monthId) {
+    await linkEventToMonth(resolvedEventId, timeNodes.monthId);
+  }
+
+  return { eventId: resolvedEventId, monthId: timeNodes?.monthId || "" };
+}
+
+function collectNeighborhood(snapshot, seedIds, depth = 1) {
+  const activeIds = new Set(seedIds.filter(Boolean));
+  let frontier = new Set(activeIds);
+
+  for (let level = 0; level < depth; level += 1) {
+    const nextFrontier = new Set();
+
+    for (const edge of snapshot.edges) {
+      if (frontier.has(edge.source) || frontier.has(edge.target)) {
+        activeIds.add(edge.source);
+        activeIds.add(edge.target);
+        nextFrontier.add(edge.source);
+        nextFrontier.add(edge.target);
+      }
+    }
+
+    frontier = nextFrontier;
+  }
+
+  return {
+    nodes: snapshot.nodes.filter((node) => activeIds.has(node.id)),
+    edges: snapshot.edges.filter((edge) => activeIds.has(edge.source) && activeIds.has(edge.target)),
+    seedIds: [...seedIds.filter(Boolean)],
+  };
 }
 
 export function buildArticlePersonId(eventId, name) {
-  return `ap-${eventId}-${slugArticleEntityName(name)}`;
+  return `person-${eventId}-${slugArticleEntityName(name)}`;
 }
 
 export function buildArticleCompanyId(eventId, name) {
-  return `ac-${eventId}-${slugArticleEntityName(name)}`;
+  return `company-${eventId}-${slugArticleEntityName(name)}`;
 }
 
-function aggregateImpactDetails(impactRows, impactPersonRows, impactCompanyRows) {
-  const impactMap = new Map();
-
-  for (const row of impactRows) {
-    const existing = impactMap.get(row.id);
-    if (existing) {
-      if (row.borrower_id && !existing.linked_borrowers.some((borrower) => borrower.id === row.borrower_id)) {
-        existing.linked_borrowers.push({ id: row.borrower_id, name: row.borrower_name });
-      }
-      continue;
-    }
-
-    impactMap.set(row.id, {
-      ...row,
-      linked_borrowers: row.borrower_id ? [{ id: row.borrower_id, name: row.borrower_name }] : [],
-      linked_persons: [],
-      linked_companies: [],
-    });
-  }
-
-  for (const row of impactPersonRows) {
-    const impact = impactMap.get(row.impact_id);
-    if (!impact) continue;
-    if (!impact.linked_persons.some((person) => person.id === row.person_id)) {
-      impact.linked_persons.push({ id: row.person_id, name: row.name, role: row.role, context: row.context });
-    }
-  }
-
-  for (const row of impactCompanyRows) {
-    const impact = impactMap.get(row.impact_id);
-    if (!impact) continue;
-    if (!impact.linked_companies.some((company) => company.id === row.company_id)) {
-      impact.linked_companies.push({ id: row.company_id, name: row.name, role: row.role, context: row.context });
-    }
-  }
-
-  return [...impactMap.values()];
+export async function listEntities(filters = {}) {
+  return (await listEntitiesInternal())
+    .filter((entity) => !filters.role || entity.role === filters.role)
+    .filter((entity) => !filters.type || entity.type === filters.type)
+    .filter((entity) => !filters.sector || entity.sector === filters.sector || entity.sectors.some((sector) => sector.name === filters.sector || sector.id === filters.sector));
 }
 
-function aggregateActionDetails(actionRows, actionBorrowerRows, actionPersonRows, actionCompanyRows) {
-  const actionMap = new Map();
-
-  for (const row of actionRows) {
-    const existing = actionMap.get(row.id);
-    if (existing) continue;
-
-    actionMap.set(row.id, {
-      ...row,
-      linked_borrowers: [],
-      linked_persons: [],
-      linked_companies: [],
-    });
-  }
-
-  for (const row of actionBorrowerRows) {
-    const action = actionMap.get(row.action_id);
-    if (!action || !row.borrower_id) continue;
-    if (!action.linked_borrowers.some((borrower) => borrower.id === row.borrower_id)) {
-      action.linked_borrowers.push({ id: row.borrower_id, name: row.borrower_name });
-    }
-  }
-
-  for (const row of actionPersonRows) {
-    const action = actionMap.get(row.action_id);
-    if (!action || !row.person_id) continue;
-    if (!action.linked_persons.some((person) => person.id === row.person_id)) {
-      action.linked_persons.push({ id: row.person_id, name: row.name, role: row.role, context: row.context });
-    }
-  }
-
-  for (const row of actionCompanyRows) {
-    const action = actionMap.get(row.action_id);
-    if (!action || !row.company_id) continue;
-    if (!action.linked_companies.some((company) => company.id === row.company_id)) {
-      action.linked_companies.push({ id: row.company_id, name: row.name, role: row.role, context: row.context });
-    }
-  }
-
-  return [...actionMap.values()];
-}
-
-function dedupeById(rows = []) {
-  return [...new Map(rows.filter((row) => row?.id).map((row) => [row.id, row])).values()];
-}
-
-async function listArticleActions(limit = 200) {
-  return query(
-    `MATCH (a:ArticleAction)
-     RETURN a.action_id AS id, a.action_date AS action_date, a.source_event_id AS source_event_id, a.entity_type AS entity_type,
-            a.entity_name AS entity_name, a.summary AS summary, a.date_reference AS date_reference, a.trigger_text AS trigger_text
+export async function listEvents(limit = 100) {
+  const rows = await query(
+    `MATCH (evt:Event)
+     OPTIONAL MATCH (evt)-[:FROM_ARTICLE]->(a:Article)
+     OPTIONAL MATCH (evt)-[:EVENT_IN_MONTH]->(m:Month)
+     RETURN evt.id AS id, evt.type AS type, evt.actor AS actor, evt.metrics AS metrics,
+            evt.time AS time, evt.summary AS summary, evt.article_id AS article_id,
+            a.id AS article_ref, a.title AS article_title, a.source AS article_source,
+            m.id AS month_id
+     ORDER BY evt.time DESC
      LIMIT ${Number(limit)}`
   );
+
+  return rows.map((row) => ({
+    ...row,
+    metrics: parseMetrics(row.metrics),
+    month_id: row.month_id || normalizeMonthId(row.time) || "",
+  }));
 }
 
-async function listArticleRiskSignals(limit = 200) {
-  return query(
-    `MATCH (s:ArticleRiskSignal)
-     RETURN s.signal_id AS id, s.signal_date AS signal_date, s.source_event_id AS source_event_id, s.entity_type AS entity_type,
-            s.entity_name AS entity_name, s.category AS category, s.severity AS severity,
-            s.rationale AS rationale, s.trigger_text AS trigger_text
+export async function listRiskSignals(limit = 100) {
+  const rows = await query(
+    `MATCH (r:RiskSignal)
+     OPTIONAL MATCH (r)-[:BELONGS_TO]->(e:Entity)
+     OPTIONAL MATCH (evt:Event)-[:DERIVED_RISK]->(r)
+     OPTIONAL MATCH (evt)-[:FROM_ARTICLE]->(a:Article)
+     OPTIONAL MATCH (r)-[:SIGNAL_IN_MONTH]->(m:Month)
+     RETURN r.id AS id, r.type AS type, r.severity AS severity, r.direction AS direction,
+            r.entity_id AS entity_id, r.event_id AS event_id, r.time AS time,
+            r.rationale AS rationale, r.created_at AS created_at,
+            e.name AS entity_name, e.role AS entity_role,
+            evt.summary AS event_summary, evt.type AS event_type,
+            a.id AS article_id, a.title AS article_title,
+            m.id AS month_id
+     ORDER BY r.time DESC, r.created_at DESC
      LIMIT ${Number(limit)}`
   );
+
+  return rows.map((row) => ({
+    ...row,
+    severity: normalizeSeverity(row.severity),
+    month_id: row.month_id || normalizeMonthId(row.time) || "",
+  }));
 }
 
-async function listArticleConsequences(limit = 200) {
-  return query(
-    `MATCH (c:ArticleConsequence)
-     RETURN c.consequence_id AS id, c.consequence_date AS consequence_date, c.source_event_id AS source_event_id, c.summary AS summary, c.severity AS severity, c.category AS category
-     LIMIT ${Number(limit)}`
-  );
-}
-
-/** Return all institutions in the graph. */
 export async function listInstitutions() {
-  return query(
-    `MATCH (i:Institution)
-     RETURN i.institution_id AS id, i.name AS name, i.country AS country, i.dsib_status AS dsib_status
-     ORDER BY i.name ASC`
-  );
+  const entities = await listEntities({ role: "bank" });
+  return entities.map((entity) => ({
+    id: entity.id,
+    name: entity.name,
+    country: entity.country || "",
+    dsib_status: "",
+  }));
 }
 
-/** Return all borrowers in the graph. */
 export async function listBorrowers() {
-  return query(
-    `MATCH (b:Borrower)
-     RETURN b.borrower_id AS id, b.borrower_name AS name, b.country AS country, b.sector_id AS sector_id
-     ORDER BY b.borrower_name ASC`
-  );
+  const entities = await listEntities();
+  return entities
+    .filter((entity) => entity.role !== "bank" && entity.type !== "person")
+    .map((entity) => ({
+      id: entity.id,
+      name: entity.name,
+      country: entity.country || "",
+      sector_id: entity.sectors[0]?.id || (entity.sector ? `sector-${slugify(entity.sector)}` : ""),
+    }));
 }
 
-/** Return all sectors in the graph. */
 export async function listSectors() {
   return query(
     `MATCH (s:Sector)
-     RETURN s.sector_id AS id, s.sector_name AS name
-     ORDER BY s.sector_name ASC`
+     RETURN s.id AS id, s.name AS name
+     ORDER BY s.name ASC`
   );
 }
 
-/** Return all news events in the graph. */
 export async function listNewsEvents(limit = 50) {
-  return query(
-    `MATCH (n:NewsEvent)
-     RETURN n.event_id AS id, n.title AS title, n.source AS source,
-            n.date AS date, n.sentiment_score AS sentiment_score, n.url AS url
-     ORDER BY n.date DESC
-     LIMIT ${Number(limit)}`
-  );
+  const articles = await listArticles(limit);
+  return articles.map((article) => ({
+    id: article.id,
+    title: article.title,
+    source: article.source,
+    date: article.published_at,
+    sentiment_score: article.sentiment,
+    url: article.url,
+  }));
 }
 
-/** Return all impact assessments in the graph. */
 export async function listImpactAssessments(limit = 100) {
-  return query(
-    `MATCH (i:ImpactAssessment)
-     RETURN i.impact_id AS id, i.impact_date AS impact_date, i.source_event_id AS source_event_id, i.title AS title, i.category AS category,
-            i.severity AS severity, i.basel_lens AS basel_lens, i.rationale AS rationale,
-            i.trigger_text AS trigger_text, i.trigger_entity AS trigger_entity
-     LIMIT ${Number(limit)}`
-  );
+  const signals = await listRiskSignals(limit);
+  return signals.map((signal) => ({
+    id: signal.id,
+    impact_date: signal.time,
+    source_event_id: signal.event_id,
+    title: signal.event_summary || signal.type,
+    category: signal.type,
+    severity: signal.severity,
+    basel_lens: signal.type,
+    rationale: signal.rationale,
+    trigger_text: signal.event_summary || "",
+    trigger_entity: signal.entity_name || signal.entity_id,
+  }));
 }
 
-/** Return recent supervisory alerts in the graph. */
 export async function listSupervisoryAlerts(limit = 100) {
-  return query(
-    `MATCH (a:SupervisoryAlert)
-     RETURN a.alert_id AS id, a.alert_date AS alert_date, a.bank_name AS bank,
-            a.borrower_name AS borrower, a.risk_score AS risk_score,
-            a.news_title AS news_title, a.news_source AS news_source,
-            a.status AS status, a.consequence AS consequence,
-            a.impact_summary AS impact_summary, a.pillar3_reference AS pillar3_reference
-     ORDER BY a.created_at DESC
-     LIMIT ${Number(limit)}`
+  const alerts = await query(
+    `MATCH (r:RiskSignal)-[:BELONGS_TO]->(bank:Entity)
+     WHERE bank.role = 'bank'
+     OPTIONAL MATCH (evt:Event)-[:DERIVED_RISK]->(r)
+     OPTIONAL MATCH (evt)-[:FROM_ARTICLE]->(a:Article)
+     OPTIONAL MATCH (borrower:Entity)-[:INVOLVED_IN]->(evt)
+     RETURN r.id AS id, r.time AS alert_date, bank.name AS bank_name,
+            borrower.name AS borrower_name, r.type AS type,
+            r.severity AS severity, r.rationale AS rationale,
+            a.title AS news_title, a.source AS news_source,
+            evt.summary AS event_summary
+     ORDER BY r.time DESC
+     LIMIT ${Number(limit * 3)}`
+  );
+
+  return dedupeById(
+    alerts
+      .filter((row) => row.bank_name)
+      .map((row) => ({
+        id: row.id,
+        alert_date: row.alert_date,
+        bank: row.bank_name,
+        borrower: row.borrower_name || "",
+        risk_score: severityToScore(row.severity) / 3,
+        news_title: row.news_title || row.event_summary || row.type,
+        news_source: row.news_source || "graph",
+        status: row.severity === "high" ? "open" : "watch",
+        consequence: row.type,
+        impact_summary: row.rationale || row.event_summary || "",
+        pillar3_reference: "",
+      }))
+      .slice(0, limit)
   );
 }
 
-/** Return nodes and edges for graph visualization. */
 export async function getGraphSnapshot() {
-  const [institutions, borrowers, sectors, newsEvents, impacts, supervisoryAlerts, borrowerSignals, articleActions, articleRiskSignals, articleConsequences, newsPointers, exposureEdges, sectorEdges, borrowerSectorEdges, newsMentionEdges, newsSectorEdges, impactBorrowerEdges, impactInstitutionEdges, impactPersonEdges, impactCompanyEdges, impactConsequenceEdges, borrowerSignalEdges, signalNewsEdges, articleActionBorrowerEdges, articleActionPersonEdges, articleActionCompanyEdges, articleActionRiskEdges, articleRiskBorrowerEdges, articleRiskPersonEdges, articleRiskCompanyEdges, articleRiskImpactEdges, bankAlertEdges, alertBorrowerEdges, alertNewsEdges, newsPointerEdges, personnel, partners, subsidiaries, osintEvents, personnelEdges, partnerEdges, subsidiaryEdges, osintEventEdges, articlePersons, articleCompanies, articlePersonEdges, articleCompanyEdges] = await Promise.all([
-    listInstitutions(),
-    listBorrowers(),
+  const [articles, entities, events, signals, sectors, years, months, embeddings, involvedEdges, derivedEdges, articleEdges, belongsEdges, yearEdges, eventMonthEdges, signalMonthEdges, mentionEdges, embeddingEdges] = await Promise.all([
+    listArticles(1000),
+    listEntitiesInternal(),
+    listEvents(2000),
+    listRiskSignals(2000),
     listSectors(),
-    listNewsEvents(100),
-    listImpactAssessments(100),
-    listSupervisoryAlerts(200),
-    query(
-      `MATCH (s:BorrowerSignal)
-       RETURN s.signal_id AS id, s.signal_date AS signal_date, s.action AS action,
-              s.consequence AS consequence, s.impact_summary AS impact_summary`
-    ),
-    listArticleActions(),
-    listArticleRiskSignals(),
-    listArticleConsequences(),
-    query(
-      `MATCH (p:NewsMemoryPointer)
-       RETURN p.pointer_id AS id, p.event_id AS event_id,
-              p.lance_table AS lance_table, p.lance_key AS lance_key`
-    ),
-    query(
-      `MATCH (i:Institution)-[e:EXPOSED_TO_BORROWER]->(b:Borrower)
-       RETURN i.institution_id AS source, b.borrower_id AS target,
-              e.exposure_value AS exposure, e.facility_type AS facility,
-              e.pillar3_reference AS reference`
-    ),
-    query(
-      `MATCH (i:Institution)-[e:EXPOSED_TO_SECTOR]->(s:Sector)
-       RETURN i.institution_id AS source, s.sector_id AS target,
-              e.exposure_value AS exposure, e.risk_weight AS risk_weight,
-              e.pillar3_reference AS reference`
-    ),
-    query(
-      `MATCH (b:Borrower)-[:BELONGS_TO_SECTOR]->(s:Sector)
-       RETURN b.borrower_id AS source, s.sector_id AS target`
-    ),
-    query(
-      `MATCH (n:NewsEvent)-[:MENTIONS_BORROWER]->(b:Borrower)
-       RETURN n.event_id AS source, b.borrower_id AS target`
-    ),
-    query(
-      `MATCH (n:NewsEvent)-[:IMPACTS_SECTOR]->(s:Sector)
-       RETURN n.event_id AS source, s.sector_id AS target`
-    ),
-    query(
-      `MATCH (i:ImpactAssessment)-[:IMPACTS_BORROWER]->(b:Borrower)
-       RETURN i.impact_id AS source, b.borrower_id AS target`
-    ),
-    query(
-      `MATCH (i:ImpactAssessment)-[:IMPACTS_INSTITUTION]->(n:Institution)
-       RETURN i.impact_id AS source, n.institution_id AS target`
-    ),
-    query(
-      `MATCH (i:ImpactAssessment)-[:IMPACTS_PERSON]->(p:ArticlePerson)
-       RETURN i.impact_id AS source, p.person_id AS target`
-    ),
-    query(
-      `MATCH (i:ImpactAssessment)-[:IMPACTS_COMPANY]->(c:ArticleCompany)
-       RETURN i.impact_id AS source, c.company_id AS target`
-    ),
-    query(
-      `MATCH (i:ImpactAssessment)-[:LEADS_TO_CONSEQUENCE]->(c:ArticleConsequence)
-       RETURN i.impact_id AS source, c.consequence_id AS target`
-    ),
-    query(
-      `MATCH (b:Borrower)-[:HAS_SIGNAL]->(s:BorrowerSignal)
-       RETURN b.borrower_id AS source, s.signal_id AS target`
-    ),
-    query(
-      `MATCH (s:BorrowerSignal)-[:SIGNAL_FROM_NEWS]->(n:NewsEvent)
-       RETURN s.signal_id AS source, n.event_id AS target`
-    ),
-    query(
-      `MATCH (b:Borrower)-[:HAS_ACTION_BORROWER]->(a:ArticleAction)
-       RETURN b.borrower_id AS source, a.action_id AS target`
-    ),
-    query(
-      `MATCH (p:ArticlePerson)-[:HAS_ACTION_PERSON]->(a:ArticleAction)
-       RETURN p.person_id AS source, a.action_id AS target`
-    ),
-    query(
-      `MATCH (c:ArticleCompany)-[:HAS_ACTION_COMPANY]->(a:ArticleAction)
-       RETURN c.company_id AS source, a.action_id AS target`
-    ),
-    query(
-      `MATCH (a:ArticleAction)-[:CREATES_RISK]->(s:ArticleRiskSignal)
-       RETURN a.action_id AS source, s.signal_id AS target`
-    ),
-    query(
-      `MATCH (b:Borrower)-[:HAS_RISK_SIGNAL_BORROWER]->(s:ArticleRiskSignal)
-       RETURN b.borrower_id AS source, s.signal_id AS target`
-    ),
-    query(
-      `MATCH (p:ArticlePerson)-[:HAS_RISK_SIGNAL_PERSON]->(s:ArticleRiskSignal)
-       RETURN p.person_id AS source, s.signal_id AS target`
-    ),
-    query(
-      `MATCH (c:ArticleCompany)-[:HAS_RISK_SIGNAL_COMPANY]->(s:ArticleRiskSignal)
-       RETURN c.company_id AS source, s.signal_id AS target`
-    ),
-    query(
-      `MATCH (s:ArticleRiskSignal)-[:RESULTS_IN_IMPACT]->(i:ImpactAssessment)
-       RETURN s.signal_id AS source, i.impact_id AS target`
-    ),
-    query(
-      `MATCH (i:Institution)-[:HAS_ALERT]->(a:SupervisoryAlert)
-       RETURN i.institution_id AS source, a.alert_id AS target`
-    ),
-    query(
-      `MATCH (a:SupervisoryAlert)-[:ALERT_ON_BORROWER]->(b:Borrower)
-       RETURN a.alert_id AS source, b.borrower_id AS target`
-    ),
-    query(
-      `MATCH (a:SupervisoryAlert)-[:ALERT_FROM_NEWS]->(n:NewsEvent)
-       RETURN a.alert_id AS source, n.event_id AS target`
-    ),
-    query(
-      `MATCH (n:NewsEvent)-[:HAS_MEMORY_POINTER]->(p:NewsMemoryPointer)
-       RETURN n.event_id AS source, p.pointer_id AS target`
-    ),
-    // OSINT nodes
-    query(`MATCH (p:Personnel) RETURN p.personnel_id AS id, p.name AS name, p.role AS role, p.context AS context, p.source_url AS source_url`),
-    query(`MATCH (p:Partner) RETURN p.partner_id AS id, p.name AS name, p.relationship AS relationship, p.context AS context, p.source_url AS source_url`),
-    query(`MATCH (s:Subsidiary) RETURN s.subsidiary_id AS id, s.name AS name, s.type AS type, s.context AS context, s.source_url AS source_url`),
-    query(`MATCH (e:OsintEvent) RETURN e.osint_event_id AS id, e.type AS type, e.summary AS summary, e.source_url AS source_url`),
-    // OSINT edges
-    query(`MATCH (i:Institution)-[:HAS_PERSONNEL]->(p:Personnel) RETURN i.institution_id AS source, p.personnel_id AS target`),
-    query(`MATCH (i:Institution)-[:HAS_PARTNER]->(p:Partner) RETURN i.institution_id AS source, p.partner_id AS target`),
-    query(`MATCH (i:Institution)-[:HAS_SUBSIDIARY]->(s:Subsidiary) RETURN i.institution_id AS source, s.subsidiary_id AS target`),
-    query(`MATCH (i:Institution)-[:HAS_OSINT_EVENT]->(e:OsintEvent) RETURN i.institution_id AS source, e.osint_event_id AS target`),
-    // Article entity nodes
-    query(`MATCH (p:ArticlePerson) RETURN p.person_id AS id, p.name AS name, p.role AS role, p.context AS context`),
-    query(`MATCH (c:ArticleCompany) RETURN c.company_id AS id, c.name AS name, c.role AS role, c.context AS context`),
-    // Article entity edges
-    query(`MATCH (n:NewsEvent)-[:MENTIONS_PERSON]->(p:ArticlePerson) RETURN n.event_id AS source, p.person_id AS target`),
-    query(`MATCH (n:NewsEvent)-[:MENTIONS_COMPANY]->(c:ArticleCompany) RETURN n.event_id AS source, c.company_id AS target`),
+    query(`MATCH (y:Year) RETURN y.id AS id ORDER BY y.id ASC`),
+    query(`MATCH (m:Month) RETURN m.id AS id, m.year_id AS year_id ORDER BY m.id ASC`),
+    query(`MATCH (p:EmbeddingPointer) RETURN p.id AS id, p.article_id AS article_id, p.lance_table AS lance_table, p.lance_key AS lance_key, p.created_at AS created_at`),
+    query(`MATCH (e:Entity)-[:INVOLVED_IN]->(evt:Event) RETURN e.id AS source, evt.id AS target`),
+    query(`MATCH (evt:Event)-[:DERIVED_RISK]->(r:RiskSignal) RETURN evt.id AS source, r.id AS target`),
+    query(`MATCH (evt:Event)-[:FROM_ARTICLE]->(a:Article) RETURN evt.id AS source, a.id AS target`),
+    query(`MATCH (r:RiskSignal)-[:BELONGS_TO]->(e:Entity) RETURN r.id AS source, e.id AS target`),
+    query(`MATCH (y:Year)-[:HAS_MONTH]->(m:Month) RETURN y.id AS source, m.id AS target`),
+    query(`MATCH (evt:Event)-[:EVENT_IN_MONTH]->(m:Month) RETURN evt.id AS source, m.id AS target`),
+    query(`MATCH (r:RiskSignal)-[:SIGNAL_IN_MONTH]->(m:Month) RETURN r.id AS source, m.id AS target`),
+    query(`MATCH (a:Article)-[:MENTIONS]->(e:Entity) RETURN a.id AS source, e.id AS target`),
+    query(`MATCH (a:Article)-[:HAS_EMBEDDING]->(p:EmbeddingPointer) RETURN a.id AS source, p.id AS target`),
   ]);
 
   const nodes = [
-    ...institutions.map((row) => ({ id: row.id, label: row.name, type: "institution", meta: row })),
-    ...borrowers.map((row) => ({ id: row.id, label: row.name, type: "borrower", meta: row })),
-    ...sectors.map((row) => ({ id: row.id, label: row.name, type: "sector", meta: row })),
-    ...newsEvents.map((row) => ({ id: row.id, label: row.title, type: "news", meta: row })),
-    ...impacts.map((row) => ({ id: row.id, label: row.title, type: "impact", meta: row })),
-    ...supervisoryAlerts.map((row) => ({ id: row.id, label: `${row.bank} ${row.borrower}`, type: "alert", meta: row })),
-    ...borrowerSignals.map((row) => ({ id: row.id, label: row.action || "Borrower signal", type: "signal", meta: row })),
-    ...articleActions.map((row) => ({ id: row.id, label: row.summary || row.entity_name || "Action", type: "article-action", meta: row })),
-    ...articleRiskSignals.map((row) => ({ id: row.id, label: row.entity_name || row.category || "Risk signal", type: "article-risk-signal", meta: row })),
-    ...articleConsequences.map((row) => ({ id: row.id, label: row.summary || row.category || "Consequence", type: "article-consequence", meta: row })),
-    ...newsPointers.map((row) => ({ id: row.id, label: `${row.lance_table}:${row.lance_key}`, type: "memory-pointer", meta: row })),
-    ...personnel.map((row) => ({ id: row.id, label: row.name, type: "personnel", meta: row })),
-    ...partners.map((row) => ({ id: row.id, label: row.name, type: "partner", meta: row })),
-    ...subsidiaries.map((row) => ({ id: row.id, label: row.name, type: "subsidiary", meta: row })),
-    ...osintEvents.map((row) => ({ id: row.id, label: row.summary?.slice(0, 50) || row.type, type: "osint-event", meta: row })),
-    ...articlePersons.map((row) => ({ id: row.id, label: row.name, type: "article-person", meta: row })),
-    ...articleCompanies.map((row) => ({ id: row.id, label: row.name, type: "article-company", meta: row })),
+    ...articles.map((row) => makeNode(row.id, "Article", row.title || row.id, row)),
+    ...entities.map((row) => makeNode(row.id, "Entity", row.name || row.id, row)),
+    ...events.map((row) => makeNode(row.id, "Event", row.summary || row.type || row.id, row)),
+    ...signals.map((row) => makeNode(row.id, "RiskSignal", `${row.type}:${row.severity}`, row)),
+    ...sectors.map((row) => makeNode(row.id, "Sector", row.name || row.id, row)),
+    ...years.map((row) => makeNode(row.id, "Year", row.id, row)),
+    ...months.map((row) => makeNode(row.id, "Month", row.id, row)),
+    ...embeddings.map((row) => makeNode(row.id, "EmbeddingPointer", row.lance_key || row.id, row)),
   ];
 
   const edges = [
-    ...exposureEdges.map((row, index) => ({ id: `exp-b-${index}`, type: "bank-borrower", ...row })),
-    ...sectorEdges.map((row, index) => ({ id: `exp-s-${index}`, type: "bank-sector", ...row })),
-    ...borrowerSectorEdges.map((row, index) => ({ id: `sector-link-${index}`, type: "borrower-sector", ...row })),
-    ...newsMentionEdges.map((row, index) => ({ id: `news-link-${index}`, type: "borrower-news", ...row })),
-    ...newsSectorEdges.map((row, index) => ({ id: `news-sector-${index}`, type: "news-sector", ...row })),
-    ...impactBorrowerEdges.map((row, index) => ({ id: `impact-borrower-${index}`, type: "impact-borrower", ...row })),
-    ...impactInstitutionEdges.map((row, index) => ({ id: `impact-institution-${index}`, type: "impact-institution", ...row })),
-    ...impactPersonEdges.map((row, index) => ({ id: `impact-person-${index}`, type: "impact-person", ...row })),
-    ...impactCompanyEdges.map((row, index) => ({ id: `impact-company-${index}`, type: "impact-company", ...row })),
-    ...impactConsequenceEdges.map((row, index) => ({ id: `impact-consequence-${index}`, type: "impact-consequence", ...row })),
-    ...borrowerSignalEdges.map((row, index) => ({ id: `borrower-signal-${index}`, type: "borrower-signal", ...row })),
-    ...signalNewsEdges.map((row, index) => ({ id: `signal-news-${index}`, type: "signal-news", ...row })),
-    ...articleActionBorrowerEdges.map((row, index) => ({ id: `article-action-borrower-${index}`, type: "article-action-borrower", ...row })),
-    ...articleActionPersonEdges.map((row, index) => ({ id: `article-action-person-${index}`, type: "article-action-person", ...row })),
-    ...articleActionCompanyEdges.map((row, index) => ({ id: `article-action-company-${index}`, type: "article-action-company", ...row })),
-    ...articleActionRiskEdges.map((row, index) => ({ id: `article-action-risk-${index}`, type: "article-action-risk", ...row })),
-    ...articleRiskBorrowerEdges.map((row, index) => ({ id: `article-risk-borrower-${index}`, type: "article-risk-borrower", ...row })),
-    ...articleRiskPersonEdges.map((row, index) => ({ id: `article-risk-person-${index}`, type: "article-risk-person", ...row })),
-    ...articleRiskCompanyEdges.map((row, index) => ({ id: `article-risk-company-${index}`, type: "article-risk-company", ...row })),
-    ...articleRiskImpactEdges.map((row, index) => ({ id: `article-risk-impact-${index}`, type: "article-risk-impact", ...row })),
-    ...bankAlertEdges.map((row, index) => ({ id: `bank-alert-${index}`, type: "bank-alert", ...row })),
-    ...alertBorrowerEdges.map((row, index) => ({ id: `alert-borrower-${index}`, type: "alert-borrower", ...row })),
-    ...alertNewsEdges.map((row, index) => ({ id: `alert-news-${index}`, type: "alert-news", ...row })),
-    ...newsPointerEdges.map((row, index) => ({ id: `news-pointer-${index}`, type: "news-pointer", ...row })),
-    ...personnelEdges.map((row, index) => ({ id: `personnel-${index}`, type: "bank-personnel", ...row })),
-    ...partnerEdges.map((row, index) => ({ id: `partner-${index}`, type: "bank-partner", ...row })),
-    ...subsidiaryEdges.map((row, index) => ({ id: `subsidiary-${index}`, type: "bank-subsidiary", ...row })),
-    ...osintEventEdges.map((row, index) => ({ id: `osint-event-${index}`, type: "bank-osint-event", ...row })),
-    ...articlePersonEdges.map((row, index) => ({ id: `art-person-${index}`, type: "news-article-person", ...row })),
-    ...articleCompanyEdges.map((row, index) => ({ id: `art-company-${index}`, type: "news-article-company", ...row })),
+    ...involvedEdges.map((row) => makeEdge(row.source, row.target, "INVOLVED_IN")),
+    ...derivedEdges.map((row) => makeEdge(row.source, row.target, "DERIVED_RISK")),
+    ...articleEdges.map((row) => makeEdge(row.source, row.target, "FROM_ARTICLE")),
+    ...belongsEdges.map((row) => makeEdge(row.source, row.target, "BELONGS_TO")),
+    ...yearEdges.map((row) => makeEdge(row.source, row.target, "HAS_MONTH")),
+    ...eventMonthEdges.map((row) => makeEdge(row.source, row.target, "EVENT_IN_MONTH")),
+    ...signalMonthEdges.map((row) => makeEdge(row.source, row.target, "SIGNAL_IN_MONTH")),
+    ...mentionEdges.map((row) => makeEdge(row.source, row.target, "MENTIONS")),
+    ...embeddingEdges.map((row) => makeEdge(row.source, row.target, "HAS_EMBEDDING")),
   ];
 
   return { nodes, edges };
 }
 
-/** Find all institutions exposed to a specific borrower. */
+export async function getEntityDetail(entityRef) {
+  const entity = await resolveEntity(entityRef);
+  if (!entity) return null;
+
+  const [events, risks] = await Promise.all([
+    getEventsForEntity(entity.id),
+    getRiskSignals({ entity: entity.id }),
+  ]);
+
+  return { entity, events, risks };
+}
+
+export async function getEventsForEntity(entityRef, filters = {}) {
+  const entity = await resolveEntity(entityRef);
+  if (!entity) return [];
+
+  const rows = await query(
+    `MATCH (e:Entity {id: $entityId})-[:INVOLVED_IN]->(evt:Event)
+     OPTIONAL MATCH (evt)-[:FROM_ARTICLE]->(a:Article)
+     OPTIONAL MATCH (evt)-[:EVENT_IN_MONTH]->(m:Month)
+     RETURN evt.id AS id, evt.type AS type, evt.actor AS actor, evt.metrics AS metrics,
+            evt.time AS time, evt.summary AS summary, evt.article_id AS article_id,
+            a.title AS article_title, a.source AS article_source, a.url AS article_url,
+            m.id AS month_id
+     ORDER BY evt.time DESC`,
+    { entityId: entity.id }
+  );
+
+  return rows
+    .map((row) => ({
+      ...row,
+      metrics: parseMetrics(row.metrics),
+      month_id: row.month_id || normalizeMonthId(row.time) || "",
+    }))
+    .filter((row) => !filters.type || row.type === filters.type)
+    .filter((row) => inMonthRange(row.month_id || normalizeMonthId(row.time) || "", filters.from || "", filters.to || ""));
+}
+
+export async function getRiskSignals(filters = {}) {
+  const rows = await listRiskSignals(2000);
+  let entityId = "";
+
+  if (filters.entity) {
+    const entity = await resolveEntity(filters.entity);
+    entityId = entity?.id || "";
+  }
+
+  return rows.filter((row) => {
+    if (entityId && row.entity_id !== entityId) return false;
+    if (filters.type && row.type !== filters.type) return false;
+    if (filters.severity && normalizeSeverity(row.severity) !== normalizeSeverity(filters.severity)) return false;
+    if (!inMonthRange(row.month_id || normalizeMonthId(row.time) || "", filters.from || "", filters.to || "")) return false;
+    return true;
+  });
+}
+
+export async function getRiskTrends(entityRef, type, from = "", to = "") {
+  const signals = await getRiskSignals({ entity: entityRef, type, from, to });
+  const buckets = new Map();
+
+  for (const signal of signals) {
+    const month = signal.month_id || normalizeMonthId(signal.time);
+    if (!month) continue;
+    const bucket = buckets.get(month) || { month, count: 0, severities: [] };
+    bucket.count += 1;
+    bucket.severities.push(severityToScore(signal.severity));
+    buckets.set(month, bucket);
+  }
+
+  return [...buckets.values()]
+    .sort((left, right) => left.month.localeCompare(right.month))
+    .map((bucket) => ({
+      month: bucket.month,
+      count: bucket.count,
+      avg_severity: average(bucket.severities),
+    }));
+}
+
+export async function getMetricTrends(entityRef, metric, from = "", to = "") {
+  const events = await getEventsForEntity(entityRef, { from, to });
+  const buckets = new Map();
+
+  for (const event of events) {
+    const metricValue = Number(event.metrics?.[metric]);
+    const month = event.month_id || normalizeMonthId(event.time);
+    if (!Number.isFinite(metricValue) || !month) continue;
+
+    const bucket = buckets.get(month) || { month, values: [] };
+    bucket.values.push(metricValue);
+    buckets.set(month, bucket);
+  }
+
+  return [...buckets.values()]
+    .sort((left, right) => left.month.localeCompare(right.month))
+    .map((bucket) => ({
+      month: bucket.month,
+      value: average(bucket.values),
+    }));
+}
+
+export async function getGraphExploration({ entry, id, depth = 2 }) {
+  const snapshot = await getGraphSnapshot();
+  let seedIds = [];
+
+  if (entry === "entity") {
+    const entity = await resolveEntity(id);
+    seedIds = entity ? [entity.id] : [];
+  } else if (entry === "risk" || entry === "article" || entry === "time") {
+    seedIds = [id];
+  } else if (entry === "sector") {
+    const sector = await resolveSector(id);
+    seedIds = sector ? [sector.id] : [];
+  }
+
+  return collectNeighborhood(snapshot, seedIds, depth);
+}
+
+export async function getCausationPath(riskSignalId) {
+  return queryOne(
+    `MATCH (evt:Event)-[:DERIVED_RISK]->(r:RiskSignal {id: $riskSignalId})-[:BELONGS_TO]->(e:Entity)
+     OPTIONAL MATCH (evt)-[:FROM_ARTICLE]->(a:Article)
+     OPTIONAL MATCH (r)-[:SIGNAL_IN_MONTH]->(m:Month)
+     RETURN r.id AS risk_id, r.type AS risk_type, r.severity AS severity, r.direction AS direction,
+            e.id AS entity_id, e.name AS entity_name, e.role AS entity_role,
+            evt.id AS event_id, evt.type AS event_type, evt.summary AS event_summary,
+            a.id AS article_id, a.title AS article_title, a.source AS article_source, a.url AS article_url, a.published_at AS article_published_at,
+            m.id AS month_id,
+            r.rationale AS rationale`,
+    { riskSignalId }
+  );
+}
+
 export async function findExposedBanks(borrowerName) {
+  const borrower = await resolveEntity(borrowerName);
+  if (!borrower) return [];
+
   return query(
-    `MATCH (b:Borrower)<-[e:EXPOSED_TO_BORROWER]-(i:Institution)
-     WHERE b.borrower_name = $name
-     RETURN i.name AS bank, e.exposure_value AS exposure,
-            e.facility_type AS facility, e.pillar3_reference AS reference`,
-    { name: borrowerName }
+    `MATCH (target:Entity {id: $entityId})-[:INVOLVED_IN]->(evt:Event)<-[:INVOLVED_IN]-(bank:Entity)
+     WHERE bank.role = 'bank' AND bank.id <> $entityId
+     RETURN bank.name AS bank, count(DISTINCT evt) * 1000000 AS exposure,
+            'co_involvement' AS facility, '' AS reference
+     ORDER BY exposure DESC`,
+    { entityId: borrower.id }
   );
 }
 
-/** Find all borrowers in a sector with their exposing institutions. */
 export async function findSectorConcentration(sectorName) {
+  const sector = await resolveSector(sectorName);
+  if (!sector) return [];
+
   return query(
-    `MATCH (i:Institution)-[e:EXPOSED_TO_BORROWER]->(b:Borrower)-[:BELONGS_TO_SECTOR]->(s:Sector)
-     WHERE s.sector_name = $sector
-     RETURN i.name AS bank, b.borrower_name AS borrower,
-            e.exposure_value AS exposure
-     ORDER BY e.exposure_value DESC`,
-    { sector: sectorName }
+    `MATCH (e:Entity)-[:IN_SECTOR]->(s:Sector {id: $sectorId})
+     OPTIONAL MATCH (e)-[:INVOLVED_IN]->(evt:Event)
+     RETURN '' AS bank, e.name AS borrower, count(DISTINCT evt) AS exposure
+     ORDER BY exposure DESC`,
+    { sectorId: sector.id }
   );
 }
 
-/** Find cross-bank exposure overlap — borrowers shared by multiple banks. */
 export async function findCrossBankOverlap() {
   return query(
-    `MATCH (i1:Institution)-[e1:EXPOSED_TO_BORROWER]->(b:Borrower)<-[e2:EXPOSED_TO_BORROWER]-(i2:Institution)
-     WHERE i1.institution_id <> i2.institution_id
-     RETURN b.borrower_name AS borrower,
-            i1.name AS bank1, e1.exposure_value AS exposure1,
-            i2.name AS bank2, e2.exposure_value AS exposure2`
+    `MATCH (left:Entity)-[:INVOLVED_IN]->(evt:Event)<-[:INVOLVED_IN]-(right:Entity)
+     WHERE left.role = 'bank' AND right.role = 'bank' AND left.id < right.id
+     RETURN left.name AS bank_a, right.name AS bank_b, count(DISTINCT evt) AS overlap_count
+     ORDER BY overlap_count DESC`
   );
 }
 
-/** Find cross-bank overlap for a specific borrower. */
 export async function findBorrowerOverlap(borrowerName) {
-  return query(
-    `MATCH (i1:Institution)-[e1:EXPOSED_TO_BORROWER]->(b:Borrower)<-[e2:EXPOSED_TO_BORROWER]-(i2:Institution)
-     WHERE i1.institution_id <> i2.institution_id AND b.borrower_name = $borrower
-     RETURN b.borrower_name AS borrower,
-            i1.name AS bank1, e1.exposure_value AS exposure1,
-            i2.name AS bank2, e2.exposure_value AS exposure2`,
-    { borrower: borrowerName }
-  );
+  return findExposedBanks(borrowerName);
 }
 
-/** Get all sectors for an institution with exposure details. */
 export async function getBankSectors(bankName) {
+  const bank = await resolveEntity(bankName);
+  if (!bank) return [];
+
   return query(
-    `MATCH (i:Institution)-[e:EXPOSED_TO_SECTOR]->(s:Sector)
-     WHERE i.name = $bank
-     RETURN s.sector_name AS sector, s.sector_id AS id,
-            e.exposure_value AS exposure, e.risk_weight AS risk_weight`,
-    { bank: bankName }
+    `MATCH (e:Entity {id: $entityId})-[:IN_SECTOR]->(s:Sector)
+     RETURN s.name AS sector, s.id AS id, 0 AS exposure, 1 AS risk_weight`,
+    { entityId: bank.id }
   );
 }
 
-/** Get all borrowers for an institution. */
 export async function getBankBorrowers(bankName) {
-  return query(
-    `MATCH (i:Institution)-[e:EXPOSED_TO_BORROWER]->(b:Borrower)
-     WHERE i.name = $bank
-     RETURN b.borrower_name AS borrower, b.borrower_id AS id,
-            e.exposure_value AS exposure, b.sector_id AS sector`,
-    { bank: bankName }
-  );
-}
+  const bank = await resolveEntity(bankName);
+  if (!bank) return [];
 
-/** Get bank borrowers with borrower signal counts. */
-export async function getBankBorrowersWithSignals(bankName) {
   return query(
-    `MATCH (i:Institution)-[e:EXPOSED_TO_BORROWER]->(b:Borrower)
-     WHERE i.name = $bank
-     OPTIONAL MATCH (b)-[:HAS_SIGNAL]->(s:BorrowerSignal)
-     RETURN b.borrower_name AS borrower, b.borrower_id AS id,
-            e.exposure_value AS exposure, b.sector_id AS sector,
-            count(s) AS signal_count
+    `MATCH (bank:Entity {id: $bankId})-[:INVOLVED_IN]->(evt:Event)<-[:INVOLVED_IN]-(other:Entity)
+     WHERE other.id <> $bankId
+     RETURN other.name AS borrower, other.id AS id,
+            count(DISTINCT evt) * 1000000 AS exposure,
+            COALESCE(other.sector, '') AS sector
      ORDER BY exposure DESC`,
-    { bank: bankName }
+    { bankId: bank.id }
   );
 }
 
-/** Get alerts for a bank from the graph. */
+export async function getBankBorrowersWithSignals(bankName) {
+  const bank = await resolveEntity(bankName);
+  if (!bank) return [];
+
+  return query(
+    `MATCH (bank:Entity {id: $bankId})-[:INVOLVED_IN]->(evt:Event)<-[:INVOLVED_IN]-(other:Entity)
+     OPTIONAL MATCH (sig:RiskSignal)-[:BELONGS_TO]->(other)
+     WHERE other.id <> $bankId
+     RETURN other.name AS borrower, other.id AS id,
+            count(DISTINCT evt) * 1000000 AS exposure,
+            COALESCE(other.sector, '') AS sector,
+            count(DISTINCT sig) AS signal_count
+     ORDER BY exposure DESC`,
+    { bankId: bank.id }
+  );
+}
+
 export async function getBankSupervisoryAlerts(bankName) {
-  return query(
-    `MATCH (i:Institution {name: $bank})-[:HAS_ALERT]->(a:SupervisoryAlert)
-     OPTIONAL MATCH (a)-[:ALERT_FROM_NEWS]->(n:NewsEvent)
-     RETURN a.alert_id AS id, a.alert_date AS date, a.bank_name AS bank,
-            a.borrower_name AS borrower, a.risk_score AS risk_score,
-            a.news_title AS news_title, a.news_source AS news_source,
-            a.consequence AS consequence, a.impact_summary AS impact_summary,
-            a.status AS status, a.pillar3_reference AS pillar3_reference,
-            n.event_id AS event_id
-     ORDER BY a.created_at DESC`,
-    { bank: bankName }
+  const bank = await resolveEntity(bankName);
+  if (!bank) return [];
+
+  const rows = await query(
+    `MATCH (r:RiskSignal)-[:BELONGS_TO]->(bank:Entity {id: $bankId})
+     OPTIONAL MATCH (evt:Event)-[:DERIVED_RISK]->(r)
+     OPTIONAL MATCH (evt)-[:FROM_ARTICLE]->(a:Article)
+     OPTIONAL MATCH (borrower:Entity)-[:INVOLVED_IN]->(evt)
+     RETURN r.id AS id, r.time AS date, bank.name AS bank, borrower.name AS borrower,
+            ${Number(RISK.alertThreshold)} AS risk_score,
+            a.source AS news_source, a.title AS news_title,
+            '' AS pillar3_reference,
+            CASE WHEN r.severity = 'high' THEN 'open' ELSE 'watch' END AS status,
+            r.type AS consequence, r.rationale AS impact_summary
+     ORDER BY r.time DESC`,
+    { bankId: bank.id }
   );
+
+  return dedupeById(rows).filter((row) => row.bank);
 }
 
-/** Get all news events linked to a borrower. */
 export async function getBorrowerNews(borrowerName) {
+  const borrower = await resolveEntity(borrowerName);
+  if (!borrower) return [];
+
   return query(
-    `MATCH (n:NewsEvent)-[:MENTIONS_BORROWER]->(b:Borrower)
-     WHERE b.borrower_name = $name
-     RETURN n.title AS title, n.source AS source, n.date AS date,
-            n.sentiment_score AS sentiment, n.url AS url
-     ORDER BY n.date DESC`,
-    { name: borrowerName }
+    `MATCH (a:Article)-[:MENTIONS]->(e:Entity {id: $entityId})
+     RETURN a.id AS event_id, a.title AS title, a.source AS source,
+            a.published_at AS date, a.sentiment AS sentiment_score, a.url AS url
+     ORDER BY a.published_at DESC`,
+    { entityId: borrower.id }
   );
 }
 
-/** Get LanceDB memory pointers for a news event. */
 export async function getNewsMemoryPointers(eventId) {
+  const direct = await query(
+    `MATCH (a:Article {id: $id})-[:HAS_EMBEDDING]->(p:EmbeddingPointer)
+     RETURN p.id AS pointer_id, p.lance_table AS lance_table, p.lance_key AS lance_key`,
+    { id: eventId }
+  );
+  if (direct.length > 0) return direct;
+
   return query(
-    `MATCH (n:NewsEvent {event_id: $eventId})-[:HAS_MEMORY_POINTER]->(p:NewsMemoryPointer)
-     RETURN p.pointer_id AS pointer_id, p.lance_table AS lance_table, p.lance_key AS lance_key`,
-    { eventId }
+    `MATCH (evt:Event {id: $id})-[:FROM_ARTICLE]->(a:Article)-[:HAS_EMBEDDING]->(p:EmbeddingPointer)
+     RETURN p.id AS pointer_id, p.lance_table AS lance_table, p.lance_key AS lance_key`,
+    { id: eventId }
   );
 }
 
-/** Return all news memory pointers in the graph. */
 export async function listNewsMemoryPointers(limit = 200) {
   return query(
-    `MATCH (n:NewsEvent)-[:HAS_MEMORY_POINTER]->(p:NewsMemoryPointer)
-     RETURN n.event_id AS event_id, n.title AS title, n.date AS date,
-            p.pointer_id AS pointer_id, p.lance_table AS lance_table, p.lance_key AS lance_key
-     ORDER BY n.date DESC
+    `MATCH (a:Article)-[:HAS_EMBEDDING]->(p:EmbeddingPointer)
+     RETURN a.id AS event_id, a.title AS title, a.published_at AS date,
+            p.id AS pointer_id, p.lance_table AS lance_table, p.lance_key AS lance_key
+     ORDER BY a.published_at DESC
      LIMIT ${Number(limit)}`
   );
 }
 
-/** Return borrower signal timeline rows across institutions. */
 export async function listBorrowerSignalTimeline(limit = 500) {
   return query(
-    `MATCH (i:Institution)-[:EXPOSED_TO_BORROWER]->(b:Borrower)-[:HAS_SIGNAL]->(s:BorrowerSignal)
-     OPTIONAL MATCH (s)-[:SIGNAL_FROM_NEWS]->(n:NewsEvent)
-     RETURN i.name AS bank, b.borrower_name AS borrower, b.borrower_id AS borrower_id,
-            s.signal_id AS signal_id, s.signal_date AS signal_date,
-            s.action AS action, s.consequence AS consequence,
-            s.impact_summary AS impact_summary,
-            n.event_id AS event_id
-     ORDER BY s.signal_date DESC, s.created_at DESC
+    `MATCH (r:RiskSignal)-[:BELONGS_TO]->(borrower:Entity)
+     OPTIONAL MATCH (evt:Event)-[:DERIVED_RISK]->(r)
+     OPTIONAL MATCH (bank:Entity)-[:INVOLVED_IN]->(evt)
+     WHERE borrower.role <> 'bank'
+     RETURN COALESCE(bank.name, '') AS bank, borrower.name AS borrower, borrower.id AS borrower_id,
+            r.id AS signal_id, r.time AS signal_date,
+            evt.summary AS action, r.type AS consequence,
+            r.rationale AS impact_summary,
+            evt.id AS event_id
+     ORDER BY r.time DESC
      LIMIT ${Number(limit)}`
   );
 }
 
-/** Get systemic neighborhood for a borrower across banks, sector, and linked news. */
 export async function getBorrowerNeighborhood(borrowerName) {
   const [banks, news, overlaps] = await Promise.all([
     findExposedBanks(borrowerName),
@@ -539,550 +718,393 @@ export async function getBorrowerNeighborhood(borrowerName) {
   return { banks, news, overlaps };
 }
 
-function getNodeTypeAndPredicate(nodeId) {
-  if (nodeId.startsWith("inst-")) return { type: "Institution", predicate: `i.institution_id = $nodeId`, alias: "i" };
-  if (nodeId.startsWith("borrower-")) return { type: "Borrower", predicate: `b.borrower_id = $nodeId`, alias: "b" };
-  if (nodeId.startsWith("sector-")) return { type: "Sector", predicate: `s.sector_id = $nodeId`, alias: "s" };
-  if (nodeId.startsWith("news-")) return { type: "NewsEvent", predicate: `n.event_id = $nodeId`, alias: "n" };
-  if (nodeId.startsWith("impact-")) return { type: "ImpactAssessment", predicate: `ia.impact_id = $nodeId`, alias: "ia" };
-  throw new Error(`Unsupported node id: ${nodeId}`);
-}
-
-/** Fetch graph neighborhood for a specific node id. */
 export async function getNodeNeighborhood(nodeId) {
   const snapshot = await getGraphSnapshot();
-  const relevantEdges = snapshot.edges.filter((edge) => edge.source === nodeId || edge.target === nodeId);
-  const relatedIds = new Set([nodeId, ...relevantEdges.map((edge) => edge.source), ...relevantEdges.map((edge) => edge.target)]);
-  const nodes = snapshot.nodes.filter((node) => relatedIds.has(node.id));
-  return { nodes, edges: relevantEdges };
+  return collectNeighborhood(snapshot, [nodeId], 1);
 }
 
-/** Execute a read-only Kuzu query with a safety guard. */
 export async function runReadOnlyGraphQuery(cypher) {
-  const normalized = cypher.trim().toUpperCase();
-  const forbidden = ["CREATE ", "MERGE ", "SET ", "DELETE ", "DROP ", "REMOVE ", "CALL DB", "COPY "];
-  if (forbidden.some((token) => normalized.includes(token))) {
-    throw new Error("Only read-only Cypher queries are allowed.");
+  const queryText = String(cypher || "").trim();
+  if (!queryText) return [];
+  if (READ_ONLY_WRITE_GUARD.test(queryText)) {
+    throw new Error("Only read-only graph queries are allowed.");
   }
-
-  // Kuzu does not implement Neo4j's type(r) helper.
-  if (/\bTYPE\s*\(/i.test(cypher)) {
-    throw new Error(
-      "Kuzu does not support type(r). Use explicit relationship labels (for example [r:EXPOSED_TO_BORROWER]) and return a literal relation name."
-    );
-  }
-
-  return query(cypher);
+  return query(queryText);
 }
 
-/** Get the exposure edge details for a specific bank-borrower pair. */
 export async function getExposureDetails(bankName, borrowerName) {
-  const rows = await query(
-    `MATCH (i:Institution)-[e:EXPOSED_TO_BORROWER]->(b:Borrower)
-     WHERE i.name = $bank AND b.borrower_name = $borrower
-     RETURN e.exposure_value AS exposure, e.facility_type AS facility,
-            e.pillar3_reference AS reference`,
-    { bank: bankName, borrower: borrowerName }
+  const bank = await resolveEntity(bankName);
+  const borrower = await resolveEntity(borrowerName);
+  if (!bank || !borrower) return null;
+
+  const row = await queryOne(
+    `MATCH (bank:Entity {id: $bankId})-[:INVOLVED_IN]->(evt:Event)<-[:INVOLVED_IN]-(borrower:Entity {id: $borrowerId})
+     RETURN count(DISTINCT evt) * 1000000 AS exposure,
+            'co_involvement' AS facility,
+            '' AS reference`,
+    { bankId: bank.id, borrowerId: borrower.id }
   );
-  return rows[0] || null;
+
+  return row?.exposure ? row : null;
 }
 
-/** Get sector risk weight for a bank-sector pair. */
 export async function getSectorRiskWeight(bankName, sectorName) {
-  const rows = await query(
-    `MATCH (i:Institution)-[e:EXPOSED_TO_SECTOR]->(s:Sector)
-     WHERE i.name = $bank AND s.sector_name = $sector
-     RETURN e.risk_weight AS risk_weight, e.exposure_value AS exposure`,
-    { bank: bankName, sector: sectorName }
+  const bank = await resolveEntity(bankName);
+  const sector = await resolveSector(sectorName);
+  if (!bank || !sector) return { risk_weight: RISK.defaultSectorWeight, exposure: 0 };
+
+  const row = await queryOne(
+    `MATCH (bank:Entity {id: $bankId})-[:INVOLVED_IN]->(evt:Event)<-[:INVOLVED_IN]-(other:Entity)-[:IN_SECTOR]->(s:Sector {id: $sectorId})
+     OPTIONAL MATCH (sig:RiskSignal)-[:BELONGS_TO]->(other)
+     RETURN ${Number(RISK.defaultSectorWeight)} + (count(DISTINCT sig) * 0.05) AS risk_weight,
+            count(DISTINCT evt) AS exposure`,
+    { bankId: bank.id, sectorId: sector.id }
   );
-  return rows[0] || null;
+
+  return row || { risk_weight: RISK.defaultSectorWeight, exposure: 0 };
 }
 
-// ── V2 API Functions ──
+export async function getCausationChain(entityId, filters = {}) {
+  const entity = await resolveEntity(entityId);
+  if (!entity) return { entity: null, events: [], risks: [], articles: [], chain: [] };
 
-/** Get the full causation chain for an entity: events → impacts → signals → alerts. */
-export async function getCausationChain(entityId) {
-  const prefix = entityId.split("-")[0];
+  const [events, risks] = await Promise.all([
+    getEventsForEntity(entity.id, { from: filters.from, to: filters.to }),
+    getRiskSignals({ entity: entity.id, type: filters.type, from: filters.from, to: filters.to }),
+  ]);
 
-  if (prefix === "borrower") {
-    const [borrowerRows, events, impacts, signals, alerts, impactEdges, signalNewsEdges, alertEdges] = await Promise.all([
-      query(`MATCH (b:Borrower {borrower_id: $id}) RETURN b.borrower_id AS id, b.borrower_name AS name, b.sector_id AS sector_id`, { id: entityId }),
-      query(`MATCH (n:NewsEvent)-[:MENTIONS_BORROWER]->(b:Borrower {borrower_id: $id})
-             RETURN n.event_id AS id, n.title AS title, n.source AS source, n.date AS date, n.sentiment_score AS sentiment_score, n.url AS url
-             ORDER BY n.date DESC`, { id: entityId }),
-      query(`MATCH (b:Borrower {borrower_id: $id})-[:HAS_ACTION_BORROWER]->(a:ArticleAction)-[:CREATES_RISK]->(:ArticleRiskSignal)-[:RESULTS_IN_IMPACT]->(ia:ImpactAssessment)
-             OPTIONAL MATCH (n:NewsEvent {event_id: ia.source_event_id})
-             RETURN ia.impact_id AS id, ia.impact_date AS impact_date, ia.title AS title, ia.category AS category, ia.severity AS severity, ia.basel_lens AS basel_lens, ia.rationale AS rationale, n.event_id AS source_event_id`, { id: entityId }),
-      query(`MATCH (b:Borrower {borrower_id: $id})-[:HAS_SIGNAL]->(s:BorrowerSignal)
-             OPTIONAL MATCH (s)-[:SIGNAL_FROM_NEWS]->(n:NewsEvent)
-             RETURN s.signal_id AS id, s.signal_date AS date, s.action AS action, s.consequence AS consequence, s.impact_summary AS impact_summary, n.event_id AS source_event_id
-             ORDER BY s.signal_date DESC`, { id: entityId }),
-      query(`MATCH (a:SupervisoryAlert)-[:ALERT_ON_BORROWER]->(b:Borrower {borrower_id: $id})
-             OPTIONAL MATCH (i:Institution)-[:HAS_ALERT]->(a)
-             OPTIONAL MATCH (a)-[:ALERT_FROM_NEWS]->(n:NewsEvent)
-             RETURN a.alert_id AS id, a.alert_date AS date, a.bank_name AS bank, a.borrower_name AS borrower, a.risk_score AS risk_score, a.consequence AS consequence, a.impact_summary AS impact_summary, a.status AS status, a.pillar3_reference AS pillar3_reference, n.event_id AS source_event_id, i.institution_id AS institution_id
-             ORDER BY a.created_at DESC`, { id: entityId }),
-      query(`MATCH (b:Borrower {borrower_id: $id})-[:HAS_ACTION_BORROWER]->(a:ArticleAction)-[:CREATES_RISK]->(:ArticleRiskSignal)-[:RESULTS_IN_IMPACT]->(ia:ImpactAssessment)
-             RETURN a.action_id AS from_id, ia.impact_id AS to_id, 'RESULTS_IN_IMPACT' AS rel`, { id: entityId }),
-      query(`MATCH (b:Borrower {borrower_id: $id})-[:HAS_SIGNAL]->(s:BorrowerSignal)-[:SIGNAL_FROM_NEWS]->(n:NewsEvent)
-             RETURN n.event_id AS from_id, s.signal_id AS to_id, 'SIGNAL_FROM_NEWS' AS rel`, { id: entityId }),
-      query(`MATCH (a:SupervisoryAlert)-[:ALERT_ON_BORROWER]->(b:Borrower {borrower_id: $id})
-             OPTIONAL MATCH (a)-[:ALERT_FROM_NEWS]->(n:NewsEvent)
-             RETURN n.event_id AS from_id, a.alert_id AS to_id, 'ALERT_FROM_NEWS' AS rel`, { id: entityId }),
-    ]);
+  const articleIds = [...new Set(events.map((event) => event.article_id).filter(Boolean))];
+  const articles = dedupeById(
+    await Promise.all(articleIds.map((articleId) => getArticleByRef(articleId)))
+  ).filter(Boolean);
 
-    const entity = borrowerRows[0] ? { id: entityId, label: borrowerRows[0].name, type: "borrower" } : { id: entityId, label: entityId, type: "borrower" };
+  const articleMap = new Map(articles.map((article) => [article.id, article]));
+  const chain = [];
 
-    const chain = [
-      ...events.map((e) => ({ from: e.id, to: entityId, relationship: "MENTIONS_BORROWER" })),
-      ...impactEdges.filter((e) => e.from_id).map((e) => ({ from: e.from_id, to: e.to_id, relationship: e.rel })),
-      ...signalNewsEdges.filter((e) => e.from_id).map((e) => ({ from: e.from_id, to: e.to_id, relationship: e.rel })),
-      ...signals.map((s) => ({ from: entityId, to: s.id, relationship: "HAS_SIGNAL" })),
-      ...alertEdges.filter((e) => e.from_id).map((e) => ({ from: e.from_id, to: e.to_id, relationship: e.rel })),
-    ];
+  for (const event of events) {
+    chain.push({
+      from: entity.name,
+      to: event.summary || event.type || event.id,
+      relationship: "INVOLVED_IN",
+    });
 
-    return { entity, events, impacts, signals, alerts, chain };
-  }
-
-  if (prefix === "inst") {
-    const [instRows, alerts, borrowerEvents, borrowerSignals] = await Promise.all([
-      query(`MATCH (i:Institution {institution_id: $id}) RETURN i.institution_id AS id, i.name AS name, i.country AS country`, { id: entityId }),
-      query(`MATCH (i:Institution {institution_id: $id})-[:HAS_ALERT]->(a:SupervisoryAlert)
-             OPTIONAL MATCH (a)-[:ALERT_ON_BORROWER]->(b:Borrower)
-             OPTIONAL MATCH (a)-[:ALERT_FROM_NEWS]->(n:NewsEvent)
-             RETURN a.alert_id AS id, a.alert_date AS date, a.bank_name AS bank, a.borrower_name AS borrower, a.risk_score AS risk_score, a.consequence AS consequence, a.impact_summary AS impact_summary, a.status AS status, a.pillar3_reference AS pillar3_reference, n.event_id AS source_event_id, b.borrower_id AS borrower_id
-             ORDER BY a.created_at DESC`, { id: entityId }),
-      query(`MATCH (i:Institution {institution_id: $id})-[:EXPOSED_TO_BORROWER]->(b:Borrower)<-[:MENTIONS_BORROWER]-(n:NewsEvent)
-             OPTIONAL MATCH (b)-[:HAS_ACTION_BORROWER]->(:ArticleAction)-[:CREATES_RISK]->(:ArticleRiskSignal)-[:RESULTS_IN_IMPACT]->(ia:ImpactAssessment)
-             RETURN n.event_id AS id, n.title AS title, n.source AS source, n.date AS date, n.sentiment_score AS sentiment_score, b.borrower_name AS borrower_name, ia.impact_id AS impact_id, ia.category AS impact_category, ia.severity AS impact_severity
-             ORDER BY n.date DESC`, { id: entityId }),
-      query(`MATCH (i:Institution {institution_id: $id})-[:EXPOSED_TO_BORROWER]->(b:Borrower)-[:HAS_SIGNAL]->(s:BorrowerSignal)
-             OPTIONAL MATCH (s)-[:SIGNAL_FROM_NEWS]->(n:NewsEvent)
-             RETURN s.signal_id AS id, s.signal_date AS date, s.action AS action, s.consequence AS consequence, s.impact_summary AS impact_summary, b.borrower_name AS borrower_name, n.event_id AS source_event_id
-             ORDER BY s.signal_date DESC`, { id: entityId }),
-    ]);
-
-    const entity = instRows[0] ? { id: entityId, label: instRows[0].name, type: "institution" } : { id: entityId, label: entityId, type: "institution" };
-
-    // Deduplicate events by id
-    const eventMap = new Map();
-    for (const row of borrowerEvents) {
-      if (!eventMap.has(row.id)) eventMap.set(row.id, { id: row.id, title: row.title, source: row.source, date: row.date, sentiment_score: row.sentiment_score, borrower_name: row.borrower_name });
+    if (event.article_id && articleMap.has(event.article_id)) {
+      chain.push({
+        from: event.summary || event.type || event.id,
+        to: articleMap.get(event.article_id).title || event.article_id,
+        relationship: "FROM_ARTICLE",
+      });
     }
-    const events = [...eventMap.values()];
-
-    // Collect impacts from borrower events
-    const impacts = borrowerEvents.filter((r) => r.impact_id).map((r) => ({ id: r.impact_id, category: r.impact_category, severity: r.impact_severity, source_event_id: r.id }));
-    const uniqueImpacts = [...new Map(impacts.map((i) => [i.id, i])).values()];
-
-    const chain = [
-      ...events.map((e) => ({ from: e.id, to: entityId, relationship: "MENTIONS_BORROWER→EXPOSED_TO_BORROWER" })),
-      ...alerts.map((a) => ({ from: entityId, to: a.id, relationship: "HAS_ALERT" })),
-    ];
-
-    return { entity, events, impacts: uniqueImpacts, signals: borrowerSignals, alerts, chain };
   }
 
-  throw new Error(`Unsupported entity prefix for causation chain: ${prefix}. Expected 'borrower' or 'inst'.`);
-}
-
-/** Get a risk heatmap matrix: banks × sectors with exposure, risk weight, and signal counts. */
-export async function getRiskHeatmap() {
-  const [sectorExposures, signalCounts] = await Promise.all([
-    query(
-      `MATCH (i:Institution)-[es:EXPOSED_TO_SECTOR]->(s:Sector)
-       RETURN i.name AS bank, i.institution_id AS bank_id, s.sector_name AS sector, s.sector_id AS sector_id,
-              es.exposure_value AS exposure, es.risk_weight AS risk_weight`
-    ),
-    query(
-      `MATCH (i:Institution)-[:EXPOSED_TO_BORROWER]->(b:Borrower)-[:BELONGS_TO_SECTOR]->(s:Sector)
-       OPTIONAL MATCH (b)-[:HAS_SIGNAL]->(sig:BorrowerSignal)
-       RETURN i.institution_id AS bank_id, s.sector_id AS sector_id,
-              count(DISTINCT b) AS borrower_count, count(DISTINCT sig) AS signal_count`
-    ),
-  ]);
-
-  const signalMap = new Map();
-  for (const row of signalCounts) {
-    signalMap.set(`${row.bank_id}::${row.sector_id}`, { borrower_count: row.borrower_count, signal_count: row.signal_count });
+  for (const risk of risks) {
+    chain.push({
+      from: entity.name,
+      to: `${risk.type} (${risk.severity})`,
+      relationship: "BELONGS_TO",
+    });
   }
 
-  const banks = [...new Set(sectorExposures.map((r) => r.bank))].sort();
-  const sectors = [...new Set(sectorExposures.map((r) => r.sector))].sort();
-
-  const cells = sectorExposures.map((row) => {
-    const extra = signalMap.get(`${row.bank_id}::${row.sector_id}`) || { borrower_count: 0, signal_count: 0 };
-    return {
-      bank: row.bank,
-      sector: row.sector,
-      exposure: row.exposure || 0,
-      risk_weight: row.risk_weight || 1,
-      borrower_count: extra.borrower_count,
-      signal_count: extra.signal_count,
-    };
-  });
-
-  return { banks, sectors, cells };
-}
-
-/** Get all related entities for a given node with typed relationship metadata. */
-export async function getEntityRelated(entityId) {
-  const prefix = entityId.split("-")[0];
-
-  if (prefix === "inst") {
-    const [instRows, borrowers, sectors, alerts, personnel, partners, subsidiaries] = await Promise.all([
-      query(`MATCH (i:Institution {institution_id: $id}) RETURN i.institution_id AS id, i.name AS name, i.country AS country, i.dsib_status AS dsib_status`, { id: entityId }),
-      query(`MATCH (i:Institution {institution_id: $id})-[e:EXPOSED_TO_BORROWER]->(b:Borrower)
-             OPTIONAL MATCH (b)-[:HAS_SIGNAL]->(s:BorrowerSignal)
-             RETURN b.borrower_id AS id, b.borrower_name AS name, b.sector_id AS sector_id, e.exposure_value AS exposure, e.facility_type AS facility, count(s) AS signal_count`, { id: entityId }),
-      query(`MATCH (i:Institution {institution_id: $id})-[e:EXPOSED_TO_SECTOR]->(s:Sector)
-             RETURN s.sector_id AS id, s.sector_name AS name, e.exposure_value AS exposure, e.risk_weight AS risk_weight`, { id: entityId }),
-      query(`MATCH (i:Institution {institution_id: $id})-[:HAS_ALERT]->(a:SupervisoryAlert)
-             RETURN a.alert_id AS id, a.alert_date AS date, a.borrower_name AS borrower, a.risk_score AS risk_score, a.status AS status
-             ORDER BY a.created_at DESC LIMIT 20`, { id: entityId }),
-      query(`MATCH (i:Institution {institution_id: $id})-[:HAS_PERSONNEL]->(p:Personnel) RETURN p.personnel_id AS id, p.name AS name, p.role AS role`, { id: entityId }),
-      query(`MATCH (i:Institution {institution_id: $id})-[:HAS_PARTNER]->(p:Partner) RETURN p.partner_id AS id, p.name AS name, p.relationship AS relationship`, { id: entityId }),
-      query(`MATCH (i:Institution {institution_id: $id})-[:HAS_SUBSIDIARY]->(s:Subsidiary) RETURN s.subsidiary_id AS id, s.name AS name, s.type AS type`, { id: entityId }),
-    ]);
-
-    const entity = instRows[0] || { id: entityId, name: entityId };
-    return { entity: { ...entity, type: "institution" }, borrowers, sectors, alerts, personnel, partners, subsidiaries };
-  }
-
-  if (prefix === "borrower") {
-    const [borrowerRows, banks, news, signals, sector] = await Promise.all([
-      query(`MATCH (b:Borrower {borrower_id: $id}) RETURN b.borrower_id AS id, b.borrower_name AS name, b.sector_id AS sector_id, b.country AS country`, { id: entityId }),
-      query(`MATCH (b:Borrower {borrower_id: $id})<-[e:EXPOSED_TO_BORROWER]-(i:Institution)
-             RETURN i.institution_id AS id, i.name AS name, e.exposure_value AS exposure, e.facility_type AS facility`, { id: entityId }),
-      query(`MATCH (n:NewsEvent)-[:MENTIONS_BORROWER]->(b:Borrower {borrower_id: $id})
-             RETURN n.event_id AS id, n.title AS title, n.source AS source, n.date AS date, n.sentiment_score AS sentiment_score
-             ORDER BY n.date DESC LIMIT 20`, { id: entityId }),
-      query(`MATCH (b:Borrower {borrower_id: $id})-[:HAS_SIGNAL]->(s:BorrowerSignal)
-             RETURN s.signal_id AS id, s.signal_date AS date, s.action AS action, s.consequence AS consequence
-             ORDER BY s.signal_date DESC LIMIT 20`, { id: entityId }),
-      query(`MATCH (b:Borrower {borrower_id: $id})-[:BELONGS_TO_SECTOR]->(s:Sector) RETURN s.sector_id AS id, s.sector_name AS name`, { id: entityId }),
-    ]);
-
-    const entity = borrowerRows[0] || { id: entityId, name: entityId };
-    return { entity: { ...entity, type: "borrower" }, banks, news, signals, sector: sector[0] || null };
-  }
-
-  if (prefix === "sector") {
-    const [sectorRows, banks, borrowers] = await Promise.all([
-      query(`MATCH (s:Sector {sector_id: $id}) RETURN s.sector_id AS id, s.sector_name AS name`, { id: entityId }),
-      query(`MATCH (s:Sector {sector_id: $id})<-[e:EXPOSED_TO_SECTOR]-(i:Institution)
-             RETURN i.institution_id AS id, i.name AS name, e.exposure_value AS exposure, e.risk_weight AS risk_weight`, { id: entityId }),
-      query(`MATCH (b:Borrower)-[:BELONGS_TO_SECTOR]->(s:Sector {sector_id: $id})
-             OPTIONAL MATCH (i:Institution)-[e:EXPOSED_TO_BORROWER]->(b)
-             RETURN b.borrower_id AS id, b.borrower_name AS name, i.name AS bank, e.exposure_value AS exposure`, { id: entityId }),
-    ]);
-
-    const entity = sectorRows[0] || { id: entityId, name: entityId };
-    return { entity: { ...entity, type: "sector" }, banks, borrowers };
-  }
-
-  throw new Error(`Unsupported entity prefix: ${prefix}. Expected 'inst', 'borrower', or 'sector'.`);
-}
-
-/**
- * Persist named persons and companies extracted from a news article.
- * Creates ArticlePerson / ArticleCompany nodes and links them to the NewsEvent.
- *
- * @param {string} eventId
- * @param {Array<{name, role, context}>} persons
- * @param {Array<{name, role, context}>} companies
- */
-export async function recordArticleEntities(eventId, persons = [], companies = []) {
-  for (const person of persons) {
-    if (!person.name) continue;
-    const personId = buildArticlePersonId(eventId, person.name);
-    await query(
-      `MERGE (p:ArticlePerson {person_id: $personId})
-       SET p.name = $name, p.role = $role, p.context = $context`,
-      { personId, name: person.name, role: person.role || "Unknown", context: person.context || "" }
-    );
-    await query(
-      `MATCH (n:NewsEvent {event_id: $eventId}), (p:ArticlePerson {person_id: $personId})
-       MERGE (n)-[:MENTIONS_PERSON]->(p)`,
-      { eventId, personId }
-    );
-  }
-
-  for (const company of companies) {
-    if (!company.name) continue;
-    const companyId = buildArticleCompanyId(eventId, company.name);
-    await query(
-      `MERGE (c:ArticleCompany {company_id: $companyId})
-       SET c.name = $name, c.role = $role, c.context = $context`,
-      { companyId, name: company.name, role: company.role || "Unknown", context: company.context || "" }
-    );
-    await query(
-      `MATCH (n:NewsEvent {event_id: $eventId}), (c:ArticleCompany {company_id: $companyId})
-       MERGE (n)-[:MENTIONS_COMPANY]->(c)`,
-      { eventId, companyId }
-    );
-  }
-}
-
-/** Return full detail for a single news event including related entities, impacts, signals, and alerts. */
-export async function getNewsEventDetail(eventId) {
-  const [eventRows, borrowers, impactRows, impactPersonRows, impactCompanyRows, actionRows, actionBorrowerRows, actionPersonRows, actionCompanyRows, riskRows, consequenceRows, signals, articleRiskSignals, alerts, persons, companies] = await Promise.all([
-    query(
-      `MATCH (n:NewsEvent {event_id: $id})
-       RETURN n.event_id AS id, n.title AS title, n.source AS source,
-              n.date AS date, n.sentiment_score AS sentiment_score, n.url AS url`,
-      { id: eventId }
-    ),
-    query(
-      `MATCH (n:NewsEvent {event_id: $id})-[:MENTIONS_BORROWER]->(b:Borrower)
-       OPTIONAL MATCH (i:Institution)-[:EXPOSED_TO_BORROWER]->(b)
-       RETURN b.borrower_id AS id, b.borrower_name AS name, b.sector_id AS sector_id,
-              i.institution_id AS institution_id, i.name AS institution_name`,
-      { id: eventId }
-    ),
-    query(
-      `MATCH (ia:ImpactAssessment {source_event_id: $id})
-       OPTIONAL MATCH (ia)-[:IMPACTS_BORROWER]->(b:Borrower)
-       RETURN ia.impact_id AS id, ia.title AS title, ia.category AS category,
-              ia.impact_date AS impact_date, ia.severity AS severity, ia.basel_lens AS basel_lens, ia.rationale AS rationale,
-              ia.trigger_text AS trigger_text, ia.trigger_entity AS trigger_entity,
-              b.borrower_id AS borrower_id, b.borrower_name AS borrower_name`,
-      { id: eventId }
-    ),
-    query(
-      `MATCH (ia:ImpactAssessment {source_event_id: $id})-[:IMPACTS_PERSON]->(p:ArticlePerson)
-       RETURN ia.impact_id AS impact_id, p.person_id AS person_id, p.name AS name, p.role AS role, p.context AS context`,
-      { id: eventId }
-    ),
-    query(
-      `MATCH (ia:ImpactAssessment {source_event_id: $id})-[:IMPACTS_COMPANY]->(c:ArticleCompany)
-       RETURN ia.impact_id AS impact_id, c.company_id AS company_id, c.name AS name, c.role AS role, c.context AS context`,
-      { id: eventId }
-    ),
-    query(
-      `MATCH (a:ArticleAction {source_event_id: $id})
-       RETURN a.action_id AS id, a.action_date AS date, a.entity_type AS entity_type,
-              a.entity_name AS entity_name, a.summary AS summary, a.date_reference AS date_reference, a.trigger_text AS trigger_text`,
-      { id: eventId }
-    ),
-    query(
-      `MATCH (b:Borrower)-[:HAS_ACTION_BORROWER]->(a:ArticleAction {source_event_id: $id})
-       RETURN a.action_id AS action_id, b.borrower_id AS borrower_id, b.borrower_name AS borrower_name`,
-      { id: eventId }
-    ),
-    query(
-      `MATCH (p:ArticlePerson)-[:HAS_ACTION_PERSON]->(a:ArticleAction {source_event_id: $id})
-       RETURN a.action_id AS action_id, p.person_id AS person_id, p.name AS name, p.role AS role, p.context AS context`,
-      { id: eventId }
-    ),
-    query(
-      `MATCH (c:ArticleCompany)-[:HAS_ACTION_COMPANY]->(a:ArticleAction {source_event_id: $id})
-       RETURN a.action_id AS action_id, c.company_id AS company_id, c.name AS name, c.role AS role, c.context AS context`,
-      { id: eventId }
-    ),
-    query(
-      `MATCH (s:ArticleRiskSignal {source_event_id: $id})
-       RETURN s.signal_id AS id, s.signal_date AS date, s.entity_type AS entity_type,
-              s.entity_name AS entity_name, s.category AS category, s.severity AS severity,
-              s.rationale AS rationale, s.trigger_text AS trigger_text`,
-      { id: eventId }
-    ),
-    query(
-      `MATCH (c:ArticleConsequence {source_event_id: $id})
-       RETURN c.consequence_id AS id, c.consequence_date AS date, c.summary AS summary, c.severity AS severity, c.category AS category`,
-      { id: eventId }
-    ),
-    query(
-      `MATCH (s:BorrowerSignal)-[:SIGNAL_FROM_NEWS]->(n:NewsEvent {event_id: $id})
-       OPTIONAL MATCH (b:Borrower)-[:HAS_SIGNAL]->(s)
-       RETURN s.signal_id AS id, s.signal_date AS date, s.action AS action,
-              s.consequence AS consequence, s.impact_summary AS impact_summary,
-              b.borrower_id AS borrower_id, b.borrower_name AS borrower_name`,
-      { id: eventId }
-    ),
-    query(
-      `MATCH (s:ArticleRiskSignal {source_event_id: $id})
-       OPTIONAL MATCH (b:Borrower)-[:HAS_RISK_SIGNAL_BORROWER]->(s)
-       OPTIONAL MATCH (p:ArticlePerson)-[:HAS_RISK_SIGNAL_PERSON]->(s)
-       OPTIONAL MATCH (c:ArticleCompany)-[:HAS_RISK_SIGNAL_COMPANY]->(s)
-       OPTIONAL MATCH (s)-[:RESULTS_IN_IMPACT]->(ia:ImpactAssessment)
-       RETURN s.signal_id AS id, s.signal_date AS date, s.entity_type AS entity_type,
-              s.entity_name AS entity_name, s.category AS category, s.severity AS severity,
-              s.rationale AS rationale, s.trigger_text AS trigger_text,
-              b.borrower_id AS borrower_id, b.borrower_name AS borrower_name,
-              p.person_id AS person_id, p.name AS person_name,
-              c.company_id AS company_id, c.name AS company_name,
-              ia.impact_id AS impact_id`,
-      { id: eventId }
-    ),
-    query(
-      `MATCH (a:SupervisoryAlert)-[:ALERT_FROM_NEWS]->(n:NewsEvent {event_id: $id})
-       OPTIONAL MATCH (a)-[:ALERT_ON_BORROWER]->(b:Borrower)
-       RETURN a.alert_id AS id, a.alert_date AS date, a.bank_name AS bank,
-              a.borrower_name AS borrower, a.risk_score AS risk_score,
-              a.consequence AS consequence, a.impact_summary AS impact_summary,
-              a.status AS status, b.borrower_id AS borrower_id`,
-      { id: eventId }
-    ),
-    query(
-      `MATCH (n:NewsEvent {event_id: $id})-[:MENTIONS_PERSON]->(p:ArticlePerson)
-       RETURN p.person_id AS id, p.name AS name, p.role AS role, p.context AS context`,
-      { id: eventId }
-    ),
-    query(
-      `MATCH (n:NewsEvent {event_id: $id})-[:MENTIONS_COMPANY]->(c:ArticleCompany)
-       RETURN c.company_id AS id, c.name AS name, c.role AS role, c.context AS context`,
-      { id: eventId }
-    ),
-  ]);
-
-  if (!eventRows.length) return null;
   return {
-    event: eventRows[0],
-    borrowers,
-    impacts: aggregateImpactDetails(impactRows, impactPersonRows, impactCompanyRows),
-    actions: aggregateActionDetails(actionRows, actionBorrowerRows, actionPersonRows, actionCompanyRows),
-    risks: dedupeById(riskRows),
-    consequences: dedupeById(consequenceRows),
-    signals,
-    articleRiskSignals,
-    alerts,
-    persons,
-    companies,
+    entity: {
+      id: entity.id,
+      label: entity.name,
+      type: entity.type,
+      role: entity.role,
+      sector: entity.sector,
+      sectors: entity.sectors,
+    },
+    events,
+    risks,
+    articles,
+    chain,
   };
 }
 
-/**
- * Delete all news-derived data from the graph:
- * NewsEvent, ImpactAssessment, BorrowerSignal (with SIGNAL_FROM_NEWS),
- * SupervisoryAlert (with ALERT_FROM_NEWS), NewsMemoryPointer, ArticlePerson, ArticleCompany,
- * ArticleAction, ArticleRiskSignal, ArticleConsequence.
- * Borrower and Institution nodes are preserved.
- */
+export async function getRiskHeatmap(from = "", to = "") {
+  const signals = (await listRiskSignals(2000))
+    .filter((signal) => signal.entity_role === "bank")
+    .filter((signal) => inMonthRange(signal.month_id || normalizeMonthId(signal.time) || "", from, to));
+  const banks = [...new Set(signals.map((signal) => signal.entity_name).filter(Boolean))].sort();
+  const riskTypes = [...new Set(signals.map((signal) => signal.type).filter(Boolean))].sort();
+  const matrix = new Map();
+
+  for (const signal of signals) {
+    const bank = signal.entity_name;
+    const riskType = signal.type;
+    const key = `${bank}::${riskType}`;
+    const bucket = matrix.get(key) || {
+      bank,
+      riskType,
+      signal_count: 0,
+      high_count: 0,
+      severity_score: 0,
+      exposure: 0,
+      borrower_count: 0,
+    };
+
+    bucket.signal_count += 1;
+    bucket.high_count += signal.severity === "high" ? 1 : 0;
+    bucket.severity_score += severityToScore(signal.severity);
+    matrix.set(key, bucket);
+  }
+
+  return {
+    banks,
+    riskTypes,
+    columnLabel: "Risk Type",
+    cells: [...matrix.values()].map((cell) => ({
+      bank: cell.bank,
+      risk_type: cell.riskType,
+      exposure: cell.exposure,
+      risk_weight: cell.signal_count ? cell.severity_score / cell.signal_count : RISK.defaultSectorWeight,
+      borrower_count: cell.borrower_count,
+      signal_count: cell.signal_count,
+      high_count: cell.high_count,
+      avg_severity: cell.signal_count ? cell.severity_score / cell.signal_count : 0,
+    })),
+  };
+}
+
+export async function getEntityRelated(entityId) {
+  const graph = await getGraphExploration({ entry: "entity", id: entityId, depth: 1 });
+  return {
+    node: graph.nodes.find((node) => node.id === entityId) || null,
+    related: graph.nodes.filter((node) => node.id !== entityId),
+    edges: graph.edges,
+  };
+}
+
+export async function recordArticleEntities(eventId, persons = [], companies = []) {
+  const articleId = await ensureLegacyArticle(eventId, eventId, "graph", new Date().toISOString().slice(0, 10));
+  const created = [];
+
+  for (const person of toArray(persons)) {
+    if (!person?.name) continue;
+    const personId = buildArticlePersonId(eventId, person.name);
+    await upsertEntity({
+      id: personId,
+      name: person.name,
+      type: "person",
+      role: person.role || "person",
+    });
+    await linkArticleToEntity(articleId, personId);
+    created.push(personId);
+  }
+
+  for (const company of toArray(companies)) {
+    if (!company?.name) continue;
+    const companyId = buildArticleCompanyId(eventId, company.name);
+    await upsertEntity({
+      id: companyId,
+      name: company.name,
+      type: "organization",
+      role: company.role || "company",
+    });
+    await linkArticleToEntity(articleId, companyId);
+    created.push(companyId);
+  }
+
+  return { articleId, created };
+}
+
+export async function getNewsEventDetail(eventId) {
+  const article = (await getArticleByRef(eventId)) || (await queryOne(
+    `MATCH (evt:Event {id: $eventId})-[:FROM_ARTICLE]->(a:Article)
+     RETURN a.id AS id, a.title AS title, a.source AS source, a.published_at AS published_at, a.url AS url, a.sentiment AS sentiment`,
+    { eventId }
+  ));
+
+  if (!article) return null;
+
+  const [entities, events, signals, pointers] = await Promise.all([
+    query(
+      `MATCH (a:Article {id: $articleId})-[:MENTIONS]->(e:Entity)
+       RETURN e.id AS id, e.name AS name, e.type AS type, e.role AS role
+       ORDER BY e.name ASC`,
+      { articleId: article.id }
+    ),
+    query(
+      `MATCH (evt:Event)-[:FROM_ARTICLE]->(a:Article {id: $articleId})
+       RETURN evt.id AS id, evt.type AS type, evt.summary AS summary, evt.time AS time, evt.metrics AS metrics`,
+      { articleId: article.id }
+    ),
+    query(
+      `MATCH (evt:Event)-[:FROM_ARTICLE]->(a:Article {id: $articleId})
+       MATCH (evt)-[:DERIVED_RISK]->(r:RiskSignal)
+       RETURN r.id AS id, r.type AS type, r.severity AS severity, r.direction AS direction, r.rationale AS rationale`,
+      { articleId: article.id }
+    ),
+    getNewsMemoryPointers(article.id),
+  ]);
+
+  return {
+    article,
+    entities,
+    events: events.map((event) => ({ ...event, metrics: parseMetrics(event.metrics) })),
+    signals: dedupeById(signals),
+    pointers,
+  };
+}
+
 export async function deleteAllNewsData() {
-  // Delete in dependency order — edges are removed automatically when nodes are deleted in KuzuDB
-  await query(`MATCH (p:ArticlePerson) DETACH DELETE p`);
-  await query(`MATCH (c:ArticleCompany) DETACH DELETE c`);
-  await query(`MATCH (p:NewsMemoryPointer) DETACH DELETE p`);
-  await query(`MATCH (s:BorrowerSignal) DETACH DELETE s`);
-  await query(`MATCH (a:SupervisoryAlert) DETACH DELETE a`);
-  await query(`MATCH (c:ArticleConsequence) DETACH DELETE c`);
-  await query(`MATCH (s:ArticleRiskSignal) DETACH DELETE s`);
-  await query(`MATCH (a:ArticleAction) DETACH DELETE a`);
-  await query(`MATCH (i:ImpactAssessment) DETACH DELETE i`);
-  await query(`MATCH (n:NewsEvent) DETACH DELETE n`);
+  await query(`MATCH (p:EmbeddingPointer) DETACH DELETE p`);
+  await query(`MATCH (r:RiskSignal) DETACH DELETE r`);
+  await query(`MATCH (evt:Event) DETACH DELETE evt`);
+  await query(`MATCH (a:Article) DETACH DELETE a`);
+  await query(`MATCH (m:Month) DETACH DELETE m`);
+  await query(`MATCH (y:Year) DETACH DELETE y`);
 }
 
-/** Record a borrower signal tied to a news event and institution context. */
-export async function recordBorrowerSignal({
-  signalId,
-  signalDate,
-  action,
-  consequence,
-  impactSummary,
-  borrowerName,
-  eventId,
-}) {
-  await query(
-    `MERGE (s:BorrowerSignal {signal_id: $signalId})
-     SET s.signal_date = $signalDate,
-         s.action = $action,
-         s.consequence = $consequence,
-         s.impact_summary = $impactSummary,
-         s.created_at = $createdAt`,
-    {
-      signalId,
-      signalDate,
-      action,
-      consequence,
-      impactSummary,
-      createdAt: new Date().toISOString(),
-    }
-  );
+export async function recordBorrowerSignal({ signalId, signalDate, action, consequence, impactSummary, borrowerName, eventId }) {
+  const borrowerId = await upsertEntity({
+    id: `org-${slugify(borrowerName)}`,
+    name: borrowerName,
+    type: "organization",
+    role: "company",
+  });
 
-  await query(
-    `MATCH (b:Borrower {borrower_name: $borrowerName}),
-           (s:BorrowerSignal {signal_id: $signalId})
-     MERGE (b)-[:HAS_SIGNAL]->(s)`,
-    { borrowerName, signalId }
-  );
+  const articleId = await ensureLegacyArticle(eventId || signalId, impactSummary || borrowerName, "graph", signalDate || "");
+  const { eventId: resolvedEventId, monthId } = await ensureLegacyEvent({
+    eventId,
+    articleId,
+    actorId: borrowerId,
+    time: signalDate ? normalizeMonthId(signalDate) || signalDate : "",
+    summary: impactSummary || consequence || action || borrowerName,
+    type: "legacy_borrower_signal",
+  });
 
-  if (eventId) {
-    await query(
-      `MATCH (s:BorrowerSignal {signal_id: $signalId}),
-             (n:NewsEvent {event_id: $eventId})
-       MERGE (s)-[:SIGNAL_FROM_NEWS]->(n)`,
-      { signalId, eventId }
-    );
+  await upsertRiskSignal({
+    id: signalId,
+    type: inferRiskType(`${action} ${consequence} ${impactSummary}`),
+    severity: "medium",
+    direction: "negative",
+    entityId: borrowerId,
+    eventId: resolvedEventId,
+    time: signalDate ? normalizeMonthId(signalDate) || signalDate : "",
+    rationale: impactSummary || consequence || action || "",
+  });
+  await linkRiskToEntity(signalId, borrowerId);
+  await linkRiskToEvent(resolvedEventId, signalId);
+  if (monthId) {
+    await linkRiskToMonth(signalId, monthId);
   }
-
 }
 
-/** Record a supervisory alert and connect it to institution, borrower, and news. */
-export async function recordSupervisoryAlert({
-  alertId,
-  alertDate,
-  bankName,
-  borrowerName,
-  action,
-  consequence,
-  impactSummary,
-  riskScore,
-  newsTitle,
-  newsSource,
-  pillar3Reference,
-  eventId,
-}) {
-  await query(
-    `MERGE (a:SupervisoryAlert {alert_id: $alertId})
-     SET a.alert_date = $alertDate,
-         a.bank_name = $bankName,
-         a.borrower_name = $borrowerName,
-         a.action = $action,
-         a.consequence = $consequence,
-         a.impact_summary = $impactSummary,
-         a.risk_score = $riskScore,
-         a.news_title = $newsTitle,
-         a.news_source = $newsSource,
-         a.pillar3_reference = $pillar3Reference,
-         a.status = "open",
-         a.created_at = $createdAt`,
-    {
-      alertId,
-      alertDate,
-      bankName,
-      borrowerName,
-      action,
-      consequence,
-      impactSummary,
-      riskScore,
-      newsTitle,
-      newsSource,
-      pillar3Reference,
-      createdAt: new Date().toISOString(),
-    }
-  );
+export async function recordSupervisoryAlert({ alertId, alertDate, bankName, borrowerName, action, consequence, impactSummary, riskScore, newsTitle, newsSource, pillar3Reference, eventId }) {
+  const bankId = await upsertEntity({
+    id: `org-${slugify(bankName)}`,
+    name: bankName,
+    type: "organization",
+    role: "bank",
+  });
 
-  await query(
-    `MATCH (i:Institution {name: $bankName}),
-           (a:SupervisoryAlert {alert_id: $alertId})
-     MERGE (i)-[:HAS_ALERT]->(a)`,
-    { bankName, alertId }
-  );
+  const borrowerId = await upsertEntity({
+    id: `org-${slugify(borrowerName)}`,
+    name: borrowerName,
+    type: "organization",
+    role: "company",
+  });
 
-  await query(
-    `MATCH (a:SupervisoryAlert {alert_id: $alertId}),
-           (b:Borrower {borrower_name: $borrowerName})
-     MERGE (a)-[:ALERT_ON_BORROWER]->(b)`,
-    { alertId, borrowerName }
-  );
+  const articleId = await ensureLegacyArticle(eventId || alertId, newsTitle || impactSummary || alertId, newsSource || "graph", alertDate || "");
+  const { eventId: resolvedEventId, monthId } = await ensureLegacyEvent({
+    eventId,
+    articleId,
+    actorId: bankId,
+    time: alertDate ? normalizeMonthId(alertDate) || alertDate : "",
+    summary: impactSummary || consequence || action || newsTitle || borrowerName,
+    type: "legacy_supervisory_alert",
+  });
 
-  if (eventId) {
-    await query(
-      `MATCH (a:SupervisoryAlert {alert_id: $alertId}),
-             (n:NewsEvent {event_id: $eventId})
-       MERGE (a)-[:ALERT_FROM_NEWS]->(n)`,
-      { alertId, eventId }
-    );
+  await linkEntityToEvent(borrowerId, resolvedEventId);
+
+  await upsertRiskSignal({
+    id: alertId,
+    type: inferRiskType(`${consequence} ${impactSummary}`),
+    severity: riskScore >= 0.66 ? "high" : riskScore >= 0.33 ? "medium" : "low",
+    direction: "negative",
+    entityId: bankId,
+    eventId: resolvedEventId,
+    time: alertDate ? normalizeMonthId(alertDate) || alertDate : "",
+    rationale: [impactSummary, `borrower=${borrowerName}`, pillar3Reference ? `reference=${pillar3Reference}` : ""].filter(Boolean).join(" | "),
+  });
+  await linkRiskToEntity(alertId, bankId);
+  await linkRiskToEvent(resolvedEventId, alertId);
+  if (monthId) {
+    await linkRiskToMonth(alertId, monthId);
   }
+}
+
+export async function getSystemRiskTrends(from = "", to = "") {
+  const signals = await listRiskSignals(2000);
+  const buckets = new Map();
+
+  for (const signal of signals) {
+    const month = signal.month_id || normalizeMonthId(signal.time);
+    if (!month || !inMonthRange(month, from, to)) continue;
+    const bucket = buckets.get(month) || { month, high: 0, medium: 0, low: 0, total: 0 };
+    bucket[normalizeSeverity(signal.severity)] += 1;
+    bucket.total += 1;
+    buckets.set(month, bucket);
+  }
+
+  return [...buckets.values()].sort((a, b) => a.month.localeCompare(b.month));
+}
+
+export async function getEmergingRisks(limit = 5) {
+  const signals = await listRiskSignals(2000);
+  const byType = new Map();
+
+  for (const signal of signals) {
+    const month = signal.month_id || normalizeMonthId(signal.time);
+    if (!month) continue;
+    const bucket = byType.get(signal.type) || { type: signal.type, total: 0, highCount: 0, months: new Map() };
+    bucket.total += 1;
+    if (signal.severity === "high") bucket.highCount += 1;
+    bucket.months.set(month, (bucket.months.get(month) || 0) + 1);
+    byType.set(signal.type, bucket);
+  }
+
+  return [...byType.values()]
+    .map((bucket) => {
+      const sortedMonths = [...bucket.months.entries()].sort((a, b) => a[0].localeCompare(b[0]));
+      const recentMonths = sortedMonths.slice(-6).map(([month, count]) => ({ month, count }));
+      const last = recentMonths.at(-1)?.count || 0;
+      const prev = recentMonths.at(-2)?.count || 0;
+      const trend = last > prev ? "rising" : last < prev ? "falling" : "flat";
+      const acceleration = last - prev;
+
+      return { type: bucket.type, total: bucket.total, highCount: bucket.highCount, trend, acceleration, recentMonths };
+    })
+    .sort((a, b) => b.acceleration - a.acceleration || b.total - a.total)
+    .slice(0, limit);
+}
+
+export async function getEntityRiskTrends(entityRef, from = "", to = "") {
+  const signals = await getRiskSignals({ entity: entityRef, from, to });
+  const monthSet = new Set();
+  const typeSet = new Set();
+  const buckets = new Map();
+
+  for (const signal of signals) {
+    const month = signal.month_id || normalizeMonthId(signal.time);
+    if (!month) continue;
+    monthSet.add(month);
+    typeSet.add(signal.type);
+    const key = `${month}::${signal.type}`;
+    buckets.set(key, (buckets.get(key) || 0) + 1);
+  }
+
+  const months = [...monthSet].sort();
+  const series = {};
+  for (const type of typeSet) {
+    series[type] = months.map((m) => buckets.get(`${m}::${type}`) || 0);
+  }
+
+  return { months, series };
+}
+
+export async function recordEmbeddingPointer({ articleId, pointerId, lanceTable = "news", lanceKey }) {
+  await upsertEmbeddingPointer({ id: pointerId, articleId, lanceTable, lanceKey });
+  await linkArticleToEmbedding(articleId, pointerId);
 }

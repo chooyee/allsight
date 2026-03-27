@@ -7,20 +7,20 @@ export const swaggerSpec = {
   openapi: "3.0.3",
   info: {
     title: "AllSight API",
-    version: "1.0.0",
-    description: "Multi-Bank Supervisory Intelligence Platform — systemic risk monitoring API.",
+    version: "2.0.0",
+    description: "Graph-driven supervisory intelligence API built around Article, Entity, Event, RiskSignal, and time hierarchy nodes.",
   },
   servers: [{ url: "/api", description: "Local server" }],
   tags: [
     { name: "System", description: "Health and diagnostics" },
-    { name: "Bootstrap", description: "Seed a bank into the graph" },
-    { name: "Sync", description: "Sync vault data to the graph" },
-    { name: "Dashboard", description: "Summary views and graph data" },
-    { name: "Graph", description: "Raw Kuzu graph queries" },
-    { name: "Crawl", description: "News crawl jobs" },
-    { name: "News", description: "News ingestion and risk alerting" },
-    { name: "Investigations", description: "Article and borrower investigation" },
-    { name: "Chat", description: "LLM chat over graph context" },
+    { name: "Bootstrap", description: "Seed graph exposure context" },
+    { name: "Dashboard", description: "High-level summary and heatmap endpoints" },
+    { name: "Entities", description: "Entity exploration and detail" },
+    { name: "Aliases", description: "Canonical entity alias management" },
+    { name: "Risk", description: "Risk signal and trend endpoints" },
+    { name: "Graph", description: "Graph snapshot and focused exploration" },
+    { name: "News", description: "Article ingestion and article detail" },
+    { name: "Macro", description: "Macro Stress Monitor and RSI endpoints" },
   ],
   paths: {
     "/health": {
@@ -29,141 +29,29 @@ export const swaggerSpec = {
         summary: "Health check",
         responses: {
           200: {
-            description: "Service is healthy",
+            description: "Service status",
             content: {
               "application/json": {
-                example: { ok: true, crawl: { running: false, steps: 0 } },
+                example: { ok: true, crawl: { running: false, status: "idle" } },
               },
             },
           },
         },
       },
     },
-
-    "/sync/vault-to-graph": {
-      post: {
-        tags: ["Sync"],
-        summary: "Sync vault markdown files into the Kuzu graph",
-        description: "Reads all banks, sectors, and borrowers from the vault and upserts them as graph nodes and edges. Use this when the graph is empty or out-of-sync with vault data.",
-        responses: {
-          200: {
-            description: "Sync completed",
-            content: {
-              "application/json": {
-                example: { ok: true, banks: 1, sectors: 6, borrowers: 4 },
-              },
-            },
-          },
-        },
-      },
-    },
-
-    "/bootstrap": {
-      post: {
-        tags: ["Bootstrap"],
-        summary: "Bootstrap a bank with sectors and borrowers",
-        requestBody: {
-          required: true,
-          content: {
-            "application/json": {
-              schema: {
-                type: "object",
-                required: ["bank_name", "sectors", "borrowers"],
-                properties: {
-                  bank_name: { type: "string", example: "Maybank" },
-                  sectors: {
-                    type: "array",
-                    items: {
-                      type: "object",
-                      required: ["name", "exposure"],
-                      properties: {
-                        name: { type: "string", example: "Real Estate" },
-                        exposure: { type: "number", example: 5000000 },
-                        risk_weight: { type: "number", example: 1.5, default: 1 },
-                        pillar3_reference: { type: "string", example: "Table 22a" },
-                      },
-                    },
-                  },
-                  borrowers: {
-                    type: "array",
-                    items: {
-                      type: "object",
-                      required: ["name", "sector", "exposure"],
-                      properties: {
-                        name: { type: "string", example: "Acme Property Sdn Bhd" },
-                        sector: { type: "string", example: "Real Estate" },
-                        exposure: { type: "number", example: 1200000 },
-                        facility_type: { type: "string", example: "term loan" },
-                        pillar3_reference: { type: "string", example: "Table 23b" },
-                        risk_rating: { type: "string", example: "BB" },
-                        country: { type: "string", example: "MY" },
-                      },
-                    },
-                  },
-                },
-              },
-              example: {
-                bank_name: "Maybank",
-                sectors: [
-                  { name: "Real Estate", exposure: 5000000, risk_weight: 1.5, pillar3_reference: "Table 22a" },
-                  { name: "Construction", exposure: 3000000, risk_weight: 1.2 },
-                ],
-                borrowers: [
-                  {
-                    name: "Acme Property Sdn Bhd",
-                    sector: "Real Estate",
-                    exposure: 1200000,
-                    facility_type: "term loan",
-                    risk_rating: "BB",
-                    country: "MY",
-                  },
-                  {
-                    name: "BuildCo Sdn Bhd",
-                    sector: "Construction",
-                    exposure: 800000,
-                    facility_type: "revolving credit",
-                    risk_rating: "B+",
-                    country: "MY",
-                  },
-                ],
-              },
-            },
-          },
-        },
-        responses: {
-          201: {
-            description: "Bank bootstrapped successfully",
-            content: {
-              "application/json": {
-                example: { ok: true, bank: "Maybank" },
-              },
-            },
-          },
-          400: {
-            description: "Validation error",
-            content: {
-              "application/json": {
-                example: { error: "bank_name is required" },
-              },
-            },
-          },
-        },
-      },
-    },
-
     "/dashboard/summary": {
       get: {
         tags: ["Dashboard"],
-        summary: "Get high-level dashboard summary across all banks",
+        summary: "Dashboard summary",
         responses: {
           200: {
-            description: "Dashboard summary",
+            description: "Entity/event/risk summary",
             content: {
               "application/json": {
                 example: {
-                  banks: [{ name: "Maybank", totalExposure: 8000000, borrowerCount: 2 }],
-                  totalBanks: 1,
-                  totalBorrowers: 2,
+                  totals: { banks: 1, entities: 6, sectors: 2, events: 4, signals: 3, articles: 2, nodes: 15, edges: 18 },
+                  banks: [{ id: "org-maybank", name: "Maybank", signalCount: 2, highRiskCount: 1 }],
+                  riskDistribution: { high: 1, medium: 1, low: 1 },
                 },
               },
             },
@@ -171,281 +59,216 @@ export const swaggerSpec = {
         },
       },
     },
-
-    "/dashboard/graph": {
+    "/entities": {
       get: {
-        tags: ["Dashboard"],
-        summary: "Get a full graph snapshot (nodes + edges)",
-        responses: {
-          200: {
-            description: "Graph snapshot",
-            content: {
-              "application/json": {
-                example: {
-                  nodes: [
-                    { id: "bank-maybank", label: "Maybank", type: "Bank" },
-                    { id: "sector-real-estate", label: "Real Estate", type: "Sector" },
-                  ],
-                  edges: [
-                    { from: "bank-maybank", to: "sector-real-estate", label: "EXPOSED_TO" },
-                  ],
-                },
-              },
-            },
-          },
-        },
-      },
-    },
-
-    "/dashboard/banks/{bankName}": {
-      get: {
-        tags: ["Dashboard"],
-        summary: "Get detail for a specific bank",
+        tags: ["Entities"],
+        summary: "List entities",
         parameters: [
-          {
-            name: "bankName",
-            in: "path",
-            required: true,
-            schema: { type: "string" },
-            example: "Maybank",
-          },
+          { name: "role", in: "query", schema: { type: "string" }, example: "bank" },
+          { name: "type", in: "query", schema: { type: "string" }, example: "organization" },
+          { name: "sector", in: "query", schema: { type: "string" }, example: "Construction" },
         ],
         responses: {
           200: {
-            description: "Bank detail",
+            description: "Entity list",
             content: {
               "application/json": {
-                example: {
-                  name: "Maybank",
-                  sectors: [{ name: "Real Estate", exposure: 5000000, risk_weight: 1.5 }],
-                  borrowers: [{ name: "Acme Property Sdn Bhd", exposure: 1200000, risk_rating: "BB" }],
-                },
+                example: [{ id: "org-maybank", name: "Maybank", role: "bank", type: "organization", sector: "" }],
               },
             },
           },
         },
       },
     },
-
-    "/dashboard/nodes/{nodeId}": {
+    "/entity-aliases": {
       get: {
-        tags: ["Dashboard"],
-        summary: "Get a node and its immediate neighbors",
-        parameters: [
-          {
-            name: "nodeId",
-            in: "path",
-            required: true,
-            schema: { type: "string" },
-            example: "bank-maybank",
-          },
-        ],
+        tags: ["Aliases"],
+        summary: "List canonical entity aliases",
         responses: {
           200: {
-            description: "Node neighborhood",
+            description: "Alias groups",
             content: {
               "application/json": {
-                example: {
-                  node: { id: "bank-maybank", label: "Maybank", type: "Bank" },
-                  neighbors: [{ id: "sector-real-estate", label: "Real Estate", relation: "EXPOSED_TO" }],
-                },
+                example: [
+                  {
+                    canonical: "Bank Negara Malaysia",
+                    aliases: ["BNM", "Bank Negara", "Central Bank of Malaysia"],
+                  },
+                ],
               },
             },
           },
         },
       },
-    },
-
-    "/kuzu/query": {
       post: {
-        tags: ["Graph"],
-        summary: "Run a read-only Kuzu Cypher query",
+        tags: ["Aliases"],
+        summary: "Add an alias to a canonical entity",
         requestBody: {
           required: true,
           content: {
             "application/json": {
-              schema: {
-                type: "object",
-                properties: {
-                  query: { type: "string" },
-                },
-              },
-              example: { query: "MATCH (b:Bank)-[:EXPOSED_TO]->(s:Sector) RETURN b.name, s.name LIMIT 10" },
-            },
-          },
-        },
-        responses: {
-          200: {
-            description: "Query results",
-            content: {
-              "application/json": {
-                example: {
-                  rows: [
-                    { "b.name": "Maybank", "s.name": "Real Estate" },
-                  ],
-                },
-              },
-            },
-          },
-        },
-      },
-    },
-
-    "/crawl/status": {
-      get: {
-        tags: ["Crawl"],
-        summary: "Get current crawl job status",
-        responses: {
-          200: {
-            description: "Crawl status",
-            content: {
-              "application/json": {
-                example: { running: false, steps: 0, startUrls: [], articlesFound: 3 },
-              },
-            },
-          },
-        },
-      },
-    },
-
-    "/crawl/start": {
-      post: {
-        tags: ["Crawl"],
-        summary: "Start a news crawl job",
-        requestBody: {
-          content: {
-            "application/json": {
-              schema: {
-                type: "object",
-                properties: {
-                  startUrls: { type: "array", items: { type: "string" } },
-                  maxSteps: { type: "integer", default: 12 },
-                  delayMs: { type: "integer", default: 800 },
-                },
-              },
               example: {
-                startUrls: ["https://theedgemarkets.com"],
-                maxSteps: 15,
-                delayMs: 1000,
-              },
-            },
-          },
-        },
-        responses: {
-          202: {
-            description: "Crawl job started",
-            content: {
-              "application/json": {
-                example: { ok: true, jobId: "crawl-1710000000000" },
-              },
-            },
-          },
-          409: {
-            description: "A crawl is already running",
-            content: {
-              "application/json": {
-                example: { error: "crawl already running" },
-              },
-            },
-          },
-        },
-      },
-    },
-
-    "/news/ingest": {
-      post: {
-        tags: ["News"],
-        summary: "Ingest a news article, run graph-RAG investigation and risk alerts",
-        requestBody: {
-          required: true,
-          content: {
-            "application/json": {
-              schema: {
-                type: "object",
-                required: ["title", "body", "source", "date", "url"],
-                properties: {
-                  title: { type: "string" },
-                  body: { type: "string" },
-                  source: { type: "string" },
-                  date: { type: "string", format: "date" },
-                  url: { type: "string", format: "uri" },
-                  sentiment_score: { type: "number", minimum: -1, maximum: 1 },
-                },
-              },
-              example: {
-                title: "Acme Property faces cash-flow squeeze amid rising rates",
-                body: "Acme Property Sdn Bhd reported a 40% decline in operating cash flow for Q1 2026, citing higher borrowing costs...",
-                source: "The Edge Markets",
-                date: "2026-03-14",
-                url: "https://theedgemarkets.com/article/acme-cashflow-2026",
-                sentiment_score: -0.72,
+                canonical: "Bank Negara Malaysia",
+                alias: "BNM",
               },
             },
           },
         },
         responses: {
           201: {
-            description: "Article ingested with investigation results and risk alerts",
+            description: "Alias saved",
             content: {
               "application/json": {
                 example: {
                   ok: true,
-                  ingestionResult: { articleId: "art-abc123", borrowersLinked: ["Acme Property Sdn Bhd"] },
-                  investigation: { summary: "Borrower shows signs of liquidity stress.", relatedNodes: [] },
-                  alerts: [{ level: "HIGH", message: "Acme Property: cash-flow deterioration detected." }],
+                  group: {
+                    canonical: "Bank Negara Malaysia",
+                    aliases: ["BNM", "Bank Negara"],
+                  },
                 },
-              },
-            },
-          },
-          400: {
-            description: "Missing required fields",
-            content: {
-              "application/json": {
-                example: { error: "title, body, source, date, and url are required" },
               },
             },
           },
         },
       },
     },
-
-    "/investigations/article": {
+    "/entities/{entityId}": {
+      get: {
+        tags: ["Entities"],
+        summary: "Entity detail",
+        parameters: [
+          { name: "entityId", in: "path", required: true, schema: { type: "string" }, example: "org-maybank" },
+        ],
+        responses: {
+          200: {
+            description: "Entity detail with events and risks",
+            content: {
+              "application/json": {
+                example: {
+                  entity: { id: "org-maybank", name: "Maybank", role: "bank" },
+                  events: [{ id: "evt-1", type: "credit_growth", summary: "Maybank credit exposure increased" }],
+                  risks: [{ id: "risk-1", type: "concentration_risk", severity: "medium" }],
+                },
+              },
+            },
+          },
+          404: { description: "Entity not found" },
+        },
+      },
+    },
+    "/entities/{entityId}/signals": {
+      get: {
+        tags: ["Risk"],
+        summary: "Signals for one entity",
+        parameters: [
+          { name: "entityId", in: "path", required: true, schema: { type: "string" } },
+          { name: "type", in: "query", schema: { type: "string" }, example: "credit_risk" },
+          { name: "severity", in: "query", schema: { type: "string" }, example: "high" },
+        ],
+        responses: {
+          200: {
+            description: "Risk signals",
+            content: {
+              "application/json": {
+                example: [{ id: "risk-1", type: "credit_risk", severity: "high", direction: "negative" }],
+              },
+            },
+          },
+        },
+      },
+    },
+    "/risk/trends": {
+      get: {
+        tags: ["Risk"],
+        summary: "Monthly risk trend for an entity and signal type",
+        parameters: [
+          { name: "entity", in: "query", required: true, schema: { type: "string" }, example: "org-maybank" },
+          { name: "type", in: "query", required: true, schema: { type: "string" }, example: "credit_risk" },
+        ],
+        responses: {
+          200: {
+            description: "Trend points",
+            content: {
+              "application/json": {
+                example: [{ month: "2026-03", count: 2, avg_severity: 2.5 }],
+              },
+            },
+          },
+        },
+      },
+    },
+    "/metrics/trends": {
+      get: {
+        tags: ["Risk"],
+        summary: "Monthly event metric trend for an entity",
+        parameters: [
+          { name: "entity", in: "query", required: true, schema: { type: "string" }, example: "org-acme-holdings" },
+          { name: "metric", in: "query", required: true, schema: { type: "string" }, example: "exposure_value" },
+        ],
+        responses: {
+          200: {
+            description: "Metric trend points",
+            content: {
+              "application/json": {
+                example: [{ month: "2026-03", value: 250000000 }],
+              },
+            },
+          },
+        },
+      },
+    },
+    "/graph/explore": {
+      get: {
+        tags: ["Graph"],
+        summary: "Focused graph exploration",
+        parameters: [
+          { name: "entry", in: "query", required: true, schema: { type: "string" }, example: "entity" },
+          { name: "id", in: "query", required: true, schema: { type: "string" }, example: "org-maybank" },
+          { name: "depth", in: "query", schema: { type: "integer" }, example: 2 },
+        ],
+        responses: {
+          200: {
+            description: "Subgraph",
+            content: {
+              "application/json": {
+                example: {
+                  nodes: [{ id: "org-maybank", label: "Maybank", type: "Entity" }],
+                  edges: [{ id: "INVOLVED_IN:org-maybank->evt-1", source: "org-maybank", target: "evt-1", type: "INVOLVED_IN" }],
+                  seedIds: ["org-maybank"],
+                },
+              },
+            },
+          },
+        },
+      },
+    },
+    "/news/ingest": {
       post: {
-        tags: ["Investigations"],
-        summary: "Investigate a news article against the graph (no ingestion)",
+        tags: ["News"],
+        summary: "Ingest one article and derive risk signals",
         requestBody: {
           required: true,
           content: {
             "application/json": {
-              schema: {
-                type: "object",
-                required: ["title", "body"],
-                properties: {
-                  title: { type: "string" },
-                  body: { type: "string" },
-                  source: { type: "string", default: "manual-review" },
-                  date: { type: "string", format: "date" },
-                  url: { type: "string", format: "uri", default: "about:blank" },
-                },
-              },
               example: {
-                title: "Construction sector NPL ratio rises to 8%",
-                body: "Bank Negara data shows non-performing loans in the construction sector reached 8% in February 2026...",
-                source: "manual-review",
-                date: "2026-03-14",
+                title: "Acme Holdings faces refinancing pressure",
+                body: "Acme Holdings is negotiating with lenders after liquidity tightened.",
+                source: "Example Wire",
+                date: "2026-03-12",
+                url: "https://example.test/article",
               },
             },
           },
         },
         responses: {
-          200: {
-            description: "Investigation result",
+          201: {
+            description: "Ingestion result",
             content: {
               "application/json": {
                 example: {
-                  summary: "Construction sector NPL stress. Exposed banks: Maybank (RM 3M).",
-                  affectedBorrowers: ["BuildCo Sdn Bhd"],
-                  relatedNodes: [],
+                  ok: true,
+                  ingestionResult: { articleId: "article-1234", eventIds: ["evt-1"] },
+                  alerts: [{ bank: "Maybank", type: "credit_risk", severity: "high", risk_score: 0.81 }],
                 },
               },
             },
@@ -453,31 +276,60 @@ export const swaggerSpec = {
         },
       },
     },
-
-    "/investigations/borrowers/{borrowerName}": {
+    "/v2/reset/full": {
+      post: {
+        tags: ["System"],
+        summary: "Full reset of persisted local data",
+        responses: {
+          200: {
+            description: "Full reset completed",
+            content: {
+              "application/json": {
+                example: {
+                  ok: true,
+                  message: "Full reset completed. Graph, LanceDB, vault bank data, projections, and logs were cleared.",
+                },
+              },
+            },
+          },
+          409: {
+            description: "Reset blocked by a running background job",
+            content: {
+              "application/json": {
+                example: { error: "Stop active crawl or OSINT jobs before running a full reset." },
+              },
+            },
+          },
+        },
+      },
+    },
+    "/v2/macro/overview": {
       get: {
-        tags: ["Investigations"],
-        summary: "Run a deep investigation on a specific borrower",
+        tags: ["Macro"],
+        summary: "Macro stress overview with Aggregate RSI and strait-level stress",
         parameters: [
           {
-            name: "borrowerName",
-            in: "path",
-            required: true,
-            schema: { type: "string" },
-            example: "Acme Property Sdn Bhd",
+            name: "refresh",
+            in: "query",
+            schema: { type: "string", enum: ["0", "1"] },
+            description: "Set refresh=1 to force live refetch bypassing TTL cache.",
           },
         ],
         responses: {
           200: {
-            description: "Borrower investigation result",
+            description: "Macro RSI payload",
             content: {
               "application/json": {
                 example: {
-                  borrower: "Acme Property Sdn Bhd",
-                  riskRating: "BB",
-                  exposure: 1200000,
-                  recentAlerts: [{ level: "HIGH", message: "Cash-flow deterioration." }],
-                  relatedArticles: ["https://theedgemarkets.com/article/acme-cashflow-2026"],
+                  generatedAt: "2026-03-27T03:20:00.000Z",
+                  aggregateRSI: 64.2,
+                  kpis: {
+                    myrStabilityGauge: { status: "watch", value: 0.132 },
+                    tradeResilienceIndex: 91.4,
+                    aggregateRSI: 64.2,
+                  },
+                  straits: [{ id: "malacca_strait", name: "Strait of Malacca", stressScore: 68.4 }],
+                  anomalies: [{ level: "high", message: "Alert: High correlation detected for Suez/Supply Chain sentiment vs MYR volatility." }],
                 },
               },
             },
@@ -485,55 +337,36 @@ export const swaggerSpec = {
         },
       },
     },
-
-    "/chat/graph": {
+    "/v2/macro/refresh": {
       post: {
-        tags: ["Chat"],
-        summary: "Chat with the LLM using graph context",
-        requestBody: {
-          required: true,
-          content: {
-            "application/json": {
-              schema: {
-                type: "object",
-                required: ["message"],
-                properties: {
-                  message: { type: "string" },
-                  history: {
-                    type: "array",
-                    items: {
-                      type: "object",
-                      properties: {
-                        role: { type: "string", enum: ["user", "assistant"] },
-                        content: { type: "string" },
-                      },
-                    },
-                  },
-                },
-              },
-              example: {
-                message: "Which borrowers have the highest exposure in the Real Estate sector?",
-                history: [],
-              },
-            },
-          },
-        },
+        tags: ["Macro"],
+        summary: "Force refresh macro stress data from upstream providers",
         responses: {
           200: {
-            description: "LLM response with graph context",
+            description: "Updated macro RSI payload",
+          },
+        },
+      },
+    },
+    "/v2/causation/{entityId}": {
+      get: {
+        tags: ["Entities"],
+        summary: "Entity causation chain",
+        parameters: [
+          { name: "entityId", in: "path", required: true, schema: { type: "string" }, example: "org-maybank" },
+        ],
+        responses: {
+          200: {
+            description: "Linked events, signals, articles, and chain links",
             content: {
               "application/json": {
                 example: {
-                  reply: "In the Real Estate sector, Acme Property Sdn Bhd has the highest exposure at RM 1.2M under Maybank.",
+                  entity: { id: "org-maybank", label: "Maybank", role: "bank" },
+                  events: [{ id: "evt-1", summary: "Refinancing pressure intensified" }],
+                  risks: [{ id: "risk-1", type: "credit_risk", severity: "high" }],
+                  articles: [{ id: "article-1", title: "Acme Holdings faces refinancing pressure" }],
+                  chain: [{ from: "Maybank", relationship: "INVOLVED_IN", to: "Refinancing pressure intensified" }],
                 },
-              },
-            },
-          },
-          400: {
-            description: "Missing message",
-            content: {
-              "application/json": {
-                example: { error: "message is required" },
               },
             },
           },

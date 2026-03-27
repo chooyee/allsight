@@ -10,6 +10,7 @@ const TABS = [
   { id: "osint", label: "OSINT" },
   { id: "ingest", label: "Article Ingest" },
   { id: "chat", label: "Analyst Chat" },
+  { id: "aliases", label: "Entity Aliases" },
   { id: "database", label: "Database" },
 ];
 
@@ -55,6 +56,7 @@ function renderTab() {
     case "osint": return renderOsint(content);
     case "ingest": return renderIngest(content);
     case "chat": return renderChat(content);
+    case "aliases": return renderAliases(content);
     case "database": return renderDatabase(content);
   }
 }
@@ -224,6 +226,54 @@ function renderChat(el) {
   `;
 }
 
+function renderAliases(el) {
+  el.innerHTML = `
+    <div class="grid gap-5 xl:grid-cols-[420px_1fr] mt-4">
+      <form id="aliasForm" class="space-y-4">
+        <div class="cortex-card rounded-[1.5rem] p-5 space-y-4">
+          <div>
+            <p class="font-mono text-[11px] uppercase tracking-[0.28em] text-mist/70">Teach Entity Equivalence</p>
+            <h3 class="mt-2 text-lg font-semibold text-white">Mark Two Names As The Same Entity</h3>
+            <p class="mt-2 text-sm text-mist/60">Use the canonical name you want stored in the graph, then add a short form, abbreviation, or alternate spelling as its alias.</p>
+          </div>
+
+          <label class="grid gap-2 text-sm text-mist/70">
+            <span class="font-mono text-[11px] uppercase tracking-[0.24em]">Canonical entity</span>
+            <input list="entityNames" name="canonical" placeholder="Bank Negara Malaysia" class="cortex-input w-full rounded-2xl px-4 py-3 text-sm text-white outline-none placeholder:text-mist/40" />
+          </label>
+
+          <label class="grid gap-2 text-sm text-mist/70">
+            <span class="font-mono text-[11px] uppercase tracking-[0.24em]">Alias</span>
+            <input name="alias" placeholder="BNM" class="cortex-input w-full rounded-2xl px-4 py-3 text-sm text-white outline-none placeholder:text-mist/40" />
+          </label>
+
+          <datalist id="entityNames"></datalist>
+
+          <div class="flex items-center gap-3">
+            <button type="submit" class="cortex-action px-6 py-3 font-mono text-[11px] uppercase tracking-[0.22em] text-cyan">Save Alias</button>
+            <button type="button" id="refreshAliasesBtn" class="cortex-action px-4 py-2 font-mono text-[11px] uppercase tracking-[0.2em] text-mist">Refresh</button>
+          </div>
+
+          <p id="aliasStatus" class="font-mono text-xs text-mist/50 min-h-[1.25rem]"></p>
+        </div>
+      </form>
+
+      <div class="cortex-card rounded-[1.5rem] p-5">
+        <div class="flex items-start justify-between gap-4 mb-4">
+          <div>
+            <p class="font-mono text-[11px] uppercase tracking-[0.28em] text-mist/70">Known Alias Groups</p>
+            <h3 class="mt-2 text-lg font-semibold text-white">Current Canonical Mappings</h3>
+          </div>
+          <span id="aliasGroupCount" class="rounded-full bg-white/[0.04] px-3 py-1 text-[10px] uppercase tracking-[0.18em] text-mist/50">0 groups</span>
+        </div>
+        <div id="aliasGroups" class="grid gap-3 max-h-[36rem] overflow-y-auto scrollbar-thin text-sm text-mist/60">Loading aliases...</div>
+      </div>
+    </div>
+  `;
+
+  loadAliasManager();
+}
+
 function wireEvents() {
   // Tab switching
   container.addEventListener("click", (e) => {
@@ -358,6 +408,81 @@ function wireTabForms() {
       }
     });
   }
+
+  const aliasForm = container.querySelector("#aliasForm");
+  if (aliasForm) {
+    aliasForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const fd = new FormData(aliasForm);
+      const status = container.querySelector("#aliasStatus");
+      status.textContent = "Saving alias...";
+
+      try {
+        const canonical = String(fd.get("canonical") || "").trim();
+        const alias = String(fd.get("alias") || "").trim();
+        const result = await requestJson("/api/entity-aliases", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ canonical, alias }),
+        });
+        status.textContent = `Saved: ${alias} → ${result.group.canonical}`;
+        aliasForm.reset();
+        invalidateCache("/api/entity-aliases");
+        loadAliasManager();
+      } catch (err) {
+        status.textContent = err.message;
+        status.classList.add("text-flare");
+      }
+    });
+
+    container.querySelector("#refreshAliasesBtn")?.addEventListener("click", () => {
+      invalidateCache("/api/entity-aliases");
+      loadAliasManager();
+    });
+  }
+}
+
+async function loadAliasManager() {
+  const groupsEl = container?.querySelector("#aliasGroups");
+  const datalist = container?.querySelector("#entityNames");
+  const countEl = container?.querySelector("#aliasGroupCount");
+  if (!groupsEl) return;
+
+  groupsEl.innerHTML = "Loading aliases...";
+
+  try {
+    const [groups, entities] = await Promise.all([
+      requestJson("/api/entity-aliases"),
+      requestJson("/api/entities"),
+    ]);
+
+    if (datalist) {
+      datalist.innerHTML = entities.map((entity) => `<option value="${entity.name}"></option>`).join("");
+    }
+
+    if (countEl) {
+      countEl.textContent = `${groups.length} group${groups.length === 1 ? "" : "s"}`;
+    }
+
+    if (!groups.length) {
+      groupsEl.innerHTML = `<p class="text-sm text-mist/50">No alias groups defined yet.</p>`;
+      return;
+    }
+
+    groupsEl.innerHTML = groups.map((group) => `
+      <div class="${cardClass} space-y-2">
+        <div class="flex items-center justify-between gap-3">
+          <p class="text-sm text-white">${group.canonical}</p>
+          <span class="text-[10px] uppercase tracking-[0.16em] text-mist/40">${group.aliases.length} aliases</span>
+        </div>
+        <div class="flex flex-wrap gap-2">
+          ${group.aliases.map((alias) => `<span class="rounded-full bg-white/[0.04] px-2 py-1 text-[10px] text-mist/70">${alias}</span>`).join("") || `<span class="text-xs text-mist/45">No aliases yet.</span>`}
+        </div>
+      </div>
+    `).join("");
+  } catch (err) {
+    groupsEl.innerHTML = `<p class="text-sm text-flare">${err.message}</p>`;
+  }
 }
 
 function renderChatMessages() {
@@ -419,6 +544,24 @@ function renderDatabase(el) {
         </div>
         <div id="resetStatus" class="mt-4 text-sm text-mist/50"></div>
       </div>
+
+      <div class="cortex-card rounded-[1.75rem] p-5">
+        <div class="flex items-start justify-between">
+          <div>
+            <p class="font-mono text-[10px] uppercase tracking-[0.24em] text-mist/50">Full Reset</p>
+            <h3 class="text-lg font-semibold text-white mt-1">Reset All Persisted Data</h3>
+            <p class="text-sm text-mist/60 mt-2 max-w-md">
+              Clears Kuzu graph storage, LanceDB article memory, vault bank data, generated views,
+              and local log files. Vault macro notes and repo files are preserved.
+            </p>
+            <p class="text-xs text-flare/70 mt-2">This action cannot be undone. Re-bootstrap and re-ingest to rebuild.</p>
+          </div>
+          <button id="resetAllBtn" class="cortex-action px-5 py-2.5 font-mono text-[11px] uppercase tracking-[0.2em] text-flare border border-flare/30 hover:bg-flare/10 transition flex-shrink-0 ml-6">
+            Full Reset
+          </button>
+        </div>
+        <div id="resetAllStatus" class="mt-4 text-sm text-mist/50"></div>
+      </div>
     </div>
   `;
 
@@ -440,6 +583,29 @@ function renderDatabase(el) {
       status.innerHTML = `<span class="text-flare">${err.message}</span>`;
       btn.disabled = false;
       btn.textContent = "Reset News";
+    }
+  });
+
+  container.querySelector("#resetAllBtn").addEventListener("click", async () => {
+    const btn = container.querySelector("#resetAllBtn");
+    const status = container.querySelector("#resetAllStatus");
+
+    if (!confirm("This will delete all persisted graph, LanceDB, vault bank, projection, and log data. Are you sure?")) return;
+
+    btn.disabled = true;
+    btn.textContent = "Resetting...";
+    status.textContent = "";
+
+    try {
+      const res = await requestJson("/api/v2/reset/full", { method: "POST" });
+      invalidateCache("/api/");
+      chatHistory = [];
+      status.innerHTML = `<span class="text-cyan">${res.message}</span>`;
+      btn.textContent = "Done";
+    } catch (err) {
+      status.innerHTML = `<span class="text-flare">${err.message}</span>`;
+      btn.disabled = false;
+      btn.textContent = "Full Reset";
     }
   });
 }

@@ -57,7 +57,7 @@ function parseSearchKeywords(url) {
  * Filters out already-visited URLs from the link list to prevent revisits.
  */
 function formatPageContext(pageSummary, history, extractedCount, visitedUrls) {
-  const visitedList = history.map((h) => h.url).join("\n  ");
+  const visitedList = [...visitedUrls].join("\n  ");
 
   // Filter out links the agent has already visited
   const freshLinks = pageSummary.links.filter((l) => !visitedUrls.has(l.href));
@@ -325,7 +325,11 @@ export async function runOsintSession(targetBank, startUrls, options = {}) {
         const linkText = decision.params?.linkText;
         if (linkText) {
           const clicked = await clickLink(page, linkText);
-          if (!clicked) console.log(`[osint] Could not click link: "${linkText}"`);
+          if (clicked) {
+            visitedUrls.add(clicked);
+          } else {
+            console.log(`[osint] Could not click link: "${linkText}"`);
+          }
         }
         break;
       }

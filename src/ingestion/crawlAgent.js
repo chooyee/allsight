@@ -114,7 +114,7 @@ function parseSearchKeywords(url) {
  * Filters out already-visited URLs from the link list to prevent revisits.
  */
 function formatPageContext(pageSummary, history, extractedCount, visitedUrls) {
-  const visitedList = history.map((h) => h.url).join("\n  ");
+  const visitedList = [...visitedUrls].join("\n  ");
 
   // Filter out links the agent has already visited
   const freshLinks = pageSummary.links.filter((l) => !visitedUrls.has(l.href));
@@ -554,7 +554,9 @@ export async function runCrawlSession(startUrls, options = {}) {
           crawlLog("crawlAgent", `Step ${step} executing click_link: "${linkText}"`);
           const clicked = await clickLink(page, linkText);
           crawlLog("crawlAgent", `Step ${step} click_link result: ${clicked ? "SUCCESS" : "FAILED"}`);
-          if (!clicked) {
+          if (clicked) {
+            visitedUrls.add(clicked);
+          } else {
             crawlWarn("crawlAgent", `Step ${step} could not find/click link: "${linkText}"`);
             console.log(`[agent] Could not click link: "${linkText}"`);
           }

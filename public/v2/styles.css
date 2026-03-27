@@ -216,3 +216,27 @@
   color: #7cf0d7;
   border-bottom-color: #7cf0d7;
 }
+
+/* Macro map */
+.macro-map-shell {
+  border-radius: 1rem;
+  overflow: hidden;
+}
+.macro-strait polygon {
+  transition: fill-opacity 0.15s ease, transform 0.15s ease;
+}
+.macro-strait:hover polygon {
+  fill-opacity: 0.84;
+}
+.macro-map-label {
+  fill: rgba(225, 228, 232, 0.9);
+  font-size: 8.8px;
+  letter-spacing: 0.03em;
+  font-family: "IBM Plex Mono", monospace;
+  pointer-events: none;
+}
+.macro-map-stat {
+  fill: rgba(233, 241, 247, 0.88);
+  font-size: 9px;
+  font-family: "IBM Plex Mono", monospace;
+}

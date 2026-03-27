@@ -1,106 +1,179 @@
-import { query, initGraph } from "./graphClient.js";
+import {
+  ensureTimeNodes,
+  initGraph,
+  linkArticleToEntity,
+  linkEntityToEvent,
+  linkEventToArticle,
+  linkEventToMonth,
+  upsertArticle,
+  upsertEntity,
+  upsertEvent,
+} from "./graphClient.js";
 import { slugify } from "../utils/config.js";
-import { crawlLog, crawlError } from "../utils/crawlLogger.js";
+import { crawlError, crawlLog } from "../utils/crawlLogger.js";
 
-/**
- * Store OSINT intelligence in KuzuDB, linking all entities to the target institution.
- *
- * @param {string} targetBank — Bank name (must match an existing Institution node)
- * @param {object} intel — { personnel: [], partners: [], subsidiaries: [], events: [] }
- * @param {string} [sourceUrl] — Source article URL for provenance
- */
+function buildEntityId(prefix, name) {
+  return `${prefix}-${slugify(name)}`;
+}
+
+function buildOsintArticleId(targetBank, sourceUrl) {
+  const sourceSlug = slugify(sourceUrl || "osint").slice(0, 48) || "osint";
+  return `article-osint-${slugify(targetBank)}-${sourceSlug}`;
+}
+
+function buildOsintEventId(kind, targetBank, label, index) {
+  return `evt-${kind}-${slugify(targetBank)}-${slugify(label).slice(0, 32)}-${index}`;
+}
+
+async function writeOsintEvent({ targetBank, articleId, kind, summary, time, entities, metrics = {} }) {
+  const bankId = buildEntityId("org", targetBank);
+  const eventId = buildOsintEventId(kind, targetBank, summary, Date.now());
+  const timeNodes = await ensureTimeNodes(time);
+
+  await upsertEvent({
+    id: eventId,
+    type: kind,
+    actor: bankId,
+    metrics,
+    time: timeNodes?.monthId || "",
+    summary,
+    articleId,
+  });
+  await linkEntityToEvent(bankId, eventId);
+  await linkEventToArticle(eventId, articleId);
+
+  if (timeNodes?.monthId) {
+    await linkEventToMonth(eventId, timeNodes.monthId);
+  }
+
+  for (const entityId of entities) {
+    await linkEntityToEvent(entityId, eventId);
+  }
+
+  return eventId;
+}
+
 export async function storeOsintIntel(targetBank, intel, sourceUrl = "") {
   await initGraph();
+
   const now = new Date().toISOString();
-  const instId = `inst-${slugify(targetBank)}`;
+  const monthId = now.slice(0, 7);
+  const bankId = buildEntityId("org", targetBank);
+  const articleId = buildOsintArticleId(targetBank, sourceUrl);
 
-  // Ensure institution exists
-  await query(
-    `MERGE (i:Institution {institution_id: $id})
-     ON CREATE SET i.name = $name, i.country = '', i.dsib_status = ''`,
-    { id: instId, name: targetBank }
-  );
+  await upsertEntity({
+    id: bankId,
+    name: targetBank,
+    type: "organization",
+    role: "bank",
+  });
 
-  // Personnel
-  for (const p of intel.personnel) {
-    const pid = `personnel-${slugify(p.name)}`;
+  await upsertArticle({
+    id: articleId,
+    title: `OSINT profile update for ${targetBank}`,
+    source: sourceUrl ? new URL(sourceUrl).hostname : "osint",
+    publishedAt: now.slice(0, 10),
+    url: sourceUrl,
+    sentiment: 0,
+  });
+
+  const createdEntityIds = [];
+
+  for (const person of intel.personnel || []) {
+    if (!person?.name) continue;
+    const entityId = buildEntityId("person", person.name);
     try {
-      await query(
-        `MERGE (n:Personnel {personnel_id: $id})
-         ON CREATE SET n.name = $name, n.role = $role, n.context = $context, n.source_url = $url, n.discovered_at = $ts
-         ON MATCH SET n.role = $role, n.context = $context, n.source_url = $url`,
-        { id: pid, name: p.name, role: p.role || "", context: p.context || "", url: sourceUrl, ts: now }
-      );
-      await query(
-        `MATCH (i:Institution {institution_id: $instId}), (p:Personnel {personnel_id: $pid})
-         MERGE (i)-[:HAS_PERSONNEL]->(p)`,
-        { instId, pid }
-      );
-    } catch (err) {
-      crawlError("osintGraphWriter", `Failed to write personnel: ${p.name}`, { message: err.message });
+      await upsertEntity({
+        id: entityId,
+        name: person.name,
+        type: "person",
+        role: person.role || "person",
+      });
+      await linkArticleToEntity(articleId, entityId);
+      await writeOsintEvent({
+        targetBank,
+        articleId,
+        kind: "personnel_update",
+        summary: `${targetBank} personnel: ${person.name}${person.role ? ` (${person.role})` : ""}`,
+        time: monthId,
+        entities: [entityId],
+        metrics: { source: "osint", context: person.context || "" },
+      });
+      createdEntityIds.push(entityId);
+    } catch (error) {
+      crawlError("osintGraphWriter", `Failed to write personnel ${person.name}`, { message: error.message });
     }
   }
 
-  // Partners
-  for (const p of intel.partners) {
-    const pid = `partner-${slugify(p.name)}`;
+  for (const partner of intel.partners || []) {
+    if (!partner?.name) continue;
+    const entityId = buildEntityId("org", partner.name);
     try {
-      await query(
-        `MERGE (n:Partner {partner_id: $id})
-         ON CREATE SET n.name = $name, n.relationship = $rel, n.context = $context, n.source_url = $url, n.discovered_at = $ts
-         ON MATCH SET n.relationship = $rel, n.context = $context, n.source_url = $url`,
-        { id: pid, name: p.name, rel: p.relationship || "", context: p.context || "", url: sourceUrl, ts: now }
-      );
-      await query(
-        `MATCH (i:Institution {institution_id: $instId}), (p:Partner {partner_id: $pid})
-         MERGE (i)-[:HAS_PARTNER]->(p)`,
-        { instId, pid }
-      );
-    } catch (err) {
-      crawlError("osintGraphWriter", `Failed to write partner: ${p.name}`, { message: err.message });
+      await upsertEntity({
+        id: entityId,
+        name: partner.name,
+        type: "organization",
+        role: "company",
+      });
+      await linkArticleToEntity(articleId, entityId);
+      await writeOsintEvent({
+        targetBank,
+        articleId,
+        kind: "partnership_update",
+        summary: `${targetBank} partner: ${partner.name}`,
+        time: monthId,
+        entities: [entityId],
+        metrics: { source: "osint", relationship: partner.relationship || "", context: partner.context || "" },
+      });
+      createdEntityIds.push(entityId);
+    } catch (error) {
+      crawlError("osintGraphWriter", `Failed to write partner ${partner.name}`, { message: error.message });
     }
   }
 
-  // Subsidiaries
-  for (const s of intel.subsidiaries) {
-    const sid = `subsidiary-${slugify(s.name)}`;
+  for (const subsidiary of intel.subsidiaries || []) {
+    if (!subsidiary?.name) continue;
+    const entityId = buildEntityId("org", subsidiary.name);
     try {
-      await query(
-        `MERGE (n:Subsidiary {subsidiary_id: $id})
-         ON CREATE SET n.name = $name, n.type = $type, n.context = $context, n.source_url = $url, n.discovered_at = $ts
-         ON MATCH SET n.type = $type, n.context = $context, n.source_url = $url`,
-        { id: sid, name: s.name, type: s.type || "", context: s.context || "", url: sourceUrl, ts: now }
-      );
-      await query(
-        `MATCH (i:Institution {institution_id: $instId}), (s:Subsidiary {subsidiary_id: $sid})
-         MERGE (i)-[:HAS_SUBSIDIARY]->(s)`,
-        { instId, sid }
-      );
-    } catch (err) {
-      crawlError("osintGraphWriter", `Failed to write subsidiary: ${s.name}`, { message: err.message });
+      await upsertEntity({
+        id: entityId,
+        name: subsidiary.name,
+        type: "organization",
+        role: subsidiary.type || "company",
+      });
+      await linkArticleToEntity(articleId, entityId);
+      await writeOsintEvent({
+        targetBank,
+        articleId,
+        kind: "subsidiary_update",
+        summary: `${targetBank} subsidiary: ${subsidiary.name}`,
+        time: monthId,
+        entities: [entityId],
+        metrics: { source: "osint", entity_type: subsidiary.type || "", context: subsidiary.context || "" },
+      });
+      createdEntityIds.push(entityId);
+    } catch (error) {
+      crawlError("osintGraphWriter", `Failed to write subsidiary ${subsidiary.name}`, { message: error.message });
     }
   }
 
-  // Events
-  for (const e of intel.events) {
-    const eid = `osint-event-${slugify(e.summary?.slice(0, 40) || e.type)}-${Date.now()}`;
+  for (const event of intel.events || []) {
     try {
-      await query(
-        `MERGE (n:OsintEvent {osint_event_id: $id})
-         ON CREATE SET n.type = $type, n.summary = $summary, n.source_url = $url, n.discovered_at = $ts`,
-        { id: eid, type: e.type || "", summary: e.summary || "", url: sourceUrl, ts: now }
-      );
-      await query(
-        `MATCH (i:Institution {institution_id: $instId}), (e:OsintEvent {osint_event_id: $eid})
-         MERGE (i)-[:HAS_OSINT_EVENT]->(e)`,
-        { instId, eid }
-      );
-    } catch (err) {
-      crawlError("osintGraphWriter", `Failed to write event: ${e.type}`, { message: err.message });
+      await writeOsintEvent({
+        targetBank,
+        articleId,
+        kind: event.type || "osint_event",
+        summary: event.summary || `OSINT event for ${targetBank}`,
+        time: monthId,
+        entities: [],
+        metrics: { source: "osint", source_url: sourceUrl },
+      });
+    } catch (error) {
+      crawlError("osintGraphWriter", `Failed to write event ${event?.type || "osint_event"}`, { message: error.message });
     }
   }
 
-  const total = intel.personnel.length + intel.partners.length + intel.subsidiaries.length + intel.events.length;
-  crawlLog("osintGraphWriter", `Stored ${total} OSINT entities for ${targetBank} in Kuzu`);
-  return { stored: total };
+  const total = (intel.personnel || []).length + (intel.partners || []).length + (intel.subsidiaries || []).length + (intel.events || []).length;
+  crawlLog("osintGraphWriter", `Stored ${total} OSINT records for ${targetBank}`, { articleId, linkedEntities: createdEntityIds.length });
+  return { stored: total, articleId, entityId: bankId };
 }

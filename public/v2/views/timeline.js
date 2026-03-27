@@ -1,298 +1,255 @@
-import { requestJson, cardClass, showLoading, showError, showEmpty, emit, state } from "../app.js";
+import { requestJson, showError, state } from "../app.js";
 import { openDrawer } from "../components/drawer.js";
-import { renderTimelineCard, LANE_COLORS } from "../components/timeline-card.js";
+import { renderMonthSelectors, getMonthRange } from "../components/month-picker.js";
 
 let container = null;
-let currentEntityId = null;
+let entities = [];
+let currentEntityId = "";
 
-const LANES = [
-  { key: "events", label: "News Events", lane: "event", color: "#ff7a59" },
-  { key: "impacts", label: "Impact Assessments", lane: "impact", color: "#4a9af5" },
-  { key: "signals", label: "Borrower Signals", lane: "signal", color: "#f1cf6a" },
-  { key: "alerts", label: "Supervisory Alerts", lane: "alert", color: "#ff4d6d" },
-];
+const ROLE_OPTIONS = ["", "bank", "company", "regulator", "person"];
+const RISK_TYPE_OPTIONS = ["", "credit_growth", "asset_quality", "capital_status", "regulatory_action", "m_and_a", "rating_change", "management_change", "market_signal"];
 
 export function mount(el) {
   container = el;
   container.innerHTML = `
     <div class="space-y-5">
-      <div class="flex flex-col gap-3 lg:flex-row lg:items-end lg:justify-between">
-        <div>
-          <p class="font-mono text-[11px] uppercase tracking-[0.28em] text-mist/70">Causation Timeline</p>
-          <h2 class="mt-2 font-display text-2xl font-semibold text-white">Entity → Event → Risk → Action → Impact → Consequence</h2>
-          <p class="text-sm text-mist/50 mt-1">Select an entity to trace its full causation chain.</p>
-        </div>
+      <div>
+        <p class="font-mono text-[11px] uppercase tracking-[0.28em] text-mist/70">Causation Timeline</p>
+        <h2 class="mt-2 font-display text-2xl font-semibold text-white">Entity → Event → Risk → Article</h2>
+        <p class="mt-2 text-sm text-mist/55">This timeline follows the new graph model directly. Each row is derived from explicit links instead of the legacy impact-action-alert chain.</p>
       </div>
 
-      <!-- Entity Selector -->
-      <div class="flex flex-wrap gap-3 items-end">
+      <div class="flex flex-wrap items-end gap-3">
         <div class="grid gap-1.5">
-          <span class="font-mono text-[10px] uppercase tracking-[0.24em] text-mist/50">Entity type</span>
-          <select id="entityType" class="cortex-input rounded-xl px-4 py-2 text-sm text-white outline-none cursor-pointer">
-            <option value="borrower">Borrower</option>
-            <option value="institution">Institution</option>
+          <span class="font-mono text-[10px] uppercase tracking-[0.24em] text-mist/50">Role</span>
+          <select id="timelineRole" class="cortex-input rounded-xl px-4 py-2 text-sm text-white outline-none">
+            ${ROLE_OPTIONS.map((role) => `<option value="${role}">${role || "All roles"}</option>`).join("")}
           </select>
         </div>
-        <div class="grid gap-1.5 flex-1 min-w-[200px]">
-          <span class="font-mono text-[10px] uppercase tracking-[0.24em] text-mist/50">Select entity</span>
-          <select id="entitySelect" class="cortex-input rounded-xl px-4 py-2 text-sm text-white outline-none cursor-pointer">
-            <option value="">Loading...</option>
+        <div class="grid min-w-[260px] flex-1 gap-1.5">
+          <span class="font-mono text-[10px] uppercase tracking-[0.24em] text-mist/50">Entity</span>
+          <select id="timelineEntity" class="cortex-input rounded-xl px-4 py-2 text-sm text-white outline-none"></select>
+        </div>
+        <div class="grid gap-1.5">
+          <span class="font-mono text-[10px] uppercase tracking-[0.24em] text-mist/50">Risk Type</span>
+          <select id="timelineRiskType" class="cortex-input rounded-xl px-4 py-2 text-sm text-white outline-none">
+            ${RISK_TYPE_OPTIONS.map((t) => `<option value="${t}">${t ? t.replace(/_/g, " ") : "All types"}</option>`).join("")}
           </select>
         </div>
-        <button id="loadChainBtn" class="cortex-action px-5 py-2 font-mono text-[11px] uppercase tracking-[0.2em] text-cyan">Load chain</button>
+        <button id="loadTimelineBtn" class="cortex-action px-5 py-2 font-mono text-[11px] uppercase tracking-[0.2em] text-cyan">Load timeline</button>
       </div>
 
-      <!-- Causation Flow -->
-      <div id="causationFlow" class="cortex-card rounded-[1.75rem] p-5">
-        <div class="flex flex-col items-center justify-center py-12 text-center gap-3">
-          <svg class="h-12 w-12 text-mist/20" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M13 17h8m0 0V9m0 8l-8-8-4 4-6-6"/></svg>
-          <p class="text-sm text-mist/40">Select an entity and click "Load chain" to view the causation timeline.</p>
-        </div>
-      </div>
+      <div id="timelineMonthPicker"></div>
 
-      <!-- Chain Summary -->
-      <div id="chainSummary" class="hidden">
-        <div class="grid gap-3 sm:grid-cols-4" id="chainMetrics"></div>
-      </div>
+      <div id="timelineSummary" class="hidden grid gap-3 sm:grid-cols-4"></div>
+      <div id="timelineContent" class="cortex-card rounded-[1.75rem] p-5 text-sm text-mist/50">Choose an entity to trace its event and risk history.</div>
     </div>
   `;
 
-  loadEntityOptions();
-  wireControls();
+  renderMonthSelectors(container.querySelector("#timelineMonthPicker"), {
+    fromId: "tlFrom",
+    toId: "tlTo",
+    onChange: () => {
+      const entityId = container.querySelector("#timelineEntity").value;
+      if (entityId) loadTimeline(entityId);
+    },
+  });
 
-  // Auto-load if entity was passed via cross-view navigation
-  if (state.selectedEntity) {
-    currentEntityId = state.selectedEntity;
-    state.selectedEntity = null;
-    loadChain(currentEntityId);
-  }
+  container.querySelector("#timelineRole").addEventListener("change", populateEntityOptions);
+  container.querySelector("#timelineRiskType").addEventListener("change", () => {
+    const entityId = container.querySelector("#timelineEntity").value;
+    if (entityId) loadTimeline(entityId);
+  });
+  container.querySelector("#loadTimelineBtn").addEventListener("click", () => {
+    const entityId = container.querySelector("#timelineEntity").value;
+    if (entityId) loadTimeline(entityId);
+  });
+
+  loadEntities();
 }
 
 export function unmount() {
   container = null;
 }
 
-async function loadEntityOptions() {
-  const typeSelect = container.querySelector("#entityType");
-  const entitySelect = container.querySelector("#entitySelect");
-
-  async function populate() {
-    const type = typeSelect.value;
-    entitySelect.innerHTML = `<option value="">Loading...</option>`;
-    try {
-      const summary = await requestJson("/api/dashboard/summary");
-      if (type === "institution") {
-        const graph = await requestJson("/api/dashboard/graph");
-        const institutions = graph.nodes.filter((n) => n.type === "institution");
-        entitySelect.innerHTML = institutions.length
-          ? institutions.map((n) => `<option value="${n.id}">${n.label}</option>`).join("")
-          : `<option value="">No institutions found</option>`;
-      } else {
-        const graph = await requestJson("/api/dashboard/graph");
-        const borrowers = graph.nodes.filter((n) => n.type === "borrower");
-        entitySelect.innerHTML = borrowers.length
-          ? borrowers.map((n) => `<option value="${n.id}">${n.label}</option>`).join("")
-          : `<option value="">No borrowers found</option>`;
-      }
-
-      // If we have a pre-selected entity, select it
-      if (currentEntityId) {
-        entitySelect.value = currentEntityId;
-      }
-    } catch (err) {
-      entitySelect.innerHTML = `<option value="">Error loading entities</option>`;
+async function loadEntities() {
+  try {
+    entities = await requestJson("/api/entities");
+    populateEntityOptions();
+    const preselected = state.selectedEntity || entities[0]?.id || "";
+    state.selectedEntity = null;
+    if (preselected) {
+      currentEntityId = preselected;
+      container.querySelector("#timelineEntity").value = preselected;
+      loadTimeline(preselected);
     }
+  } catch (error) {
+    showError(container, error.message, loadEntities);
   }
-
-  typeSelect.addEventListener("change", populate);
-  await populate();
 }
 
-function wireControls() {
-  container.querySelector("#loadChainBtn").addEventListener("click", () => {
-    const entityId = container.querySelector("#entitySelect").value;
-    if (entityId) loadChain(entityId);
-  });
+function populateEntityOptions() {
+  const role = container.querySelector("#timelineRole").value;
+  const select = container.querySelector("#timelineEntity");
+  const filtered = entities.filter((entity) => !role || entity.role === role);
+
+  select.innerHTML = filtered.length
+    ? filtered.map((entity) => `<option value="${entity.id}">${entity.name} · ${entity.role || entity.type}</option>`).join("")
+    : `<option value="">No entities found</option>`;
+
+  if (currentEntityId && filtered.some((entity) => entity.id === currentEntityId)) {
+    select.value = currentEntityId;
+  }
 }
 
-async function loadChain(entityId) {
+async function loadTimeline(entityId) {
   currentEntityId = entityId;
-  const flow = container.querySelector("#causationFlow");
-  flow.innerHTML = `<div class="p-8"><div class="skeleton h-8 w-48 mb-4"></div><div class="skeleton h-32 w-full"></div></div>`;
+  const target = container.querySelector("#timelineContent");
+  target.innerHTML = `<div class="grid gap-3"><div class="skeleton h-10 w-48"></div><div class="skeleton h-28"></div><div class="skeleton h-28"></div></div>`;
 
   try {
-    const data = await requestJson(`/api/v2/causation/${encodeURIComponent(entityId)}`);
-    renderCausationFlow(data);
-    renderChainSummary(data);
-  } catch (err) {
-    showError(flow, err.message, () => loadChain(entityId));
+    const { from, to } = getMonthRange(container, { fromId: "tlFrom", toId: "tlTo" });
+    const riskType = container.querySelector("#timelineRiskType")?.value || "";
+    const qs = new URLSearchParams();
+    if (from) qs.set("from", from);
+    if (to) qs.set("to", to);
+    if (riskType) qs.set("type", riskType);
+    const suffix = qs.toString() ? `?${qs}` : "";
+
+    const data = await requestJson(`/api/v2/causation/${encodeURIComponent(entityId)}${suffix}`);
+    renderSummary(data);
+    renderTimeline(data);
+  } catch (error) {
+    showError(target, error.message, () => loadTimeline(entityId));
   }
 }
 
-function renderCausationFlow(data) {
-  const flow = container.querySelector("#causationFlow");
-  const { entity, events, impacts, signals, alerts } = data;
+function renderSummary(data) {
+  const target = container.querySelector("#timelineSummary");
+  target.classList.remove("hidden");
+  const metrics = [
+    { label: "Events", value: data.events?.length || 0, color: "text-flare" },
+    { label: "Risk Signals", value: data.risks?.length || 0, color: "text-acid" },
+    { label: "Articles", value: data.articles?.length || 0, color: "text-cyan" },
+    { label: "Links", value: data.chain?.length || 0, color: "text-mist" },
+  ];
 
-  const laneData = { events, impacts, signals, alerts };
-  const hasAnyData = events.length + impacts.length + signals.length + alerts.length > 0;
-
-  if (!hasAnyData) {
-    flow.innerHTML = `
-      <div class="flex flex-col items-center justify-center py-12 text-center gap-3">
-        <svg class="h-10 w-10 text-mist/20" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M20 13V6a2 2 0 00-2-2H6a2 2 0 00-2 2v7m16 0v5a2 2 0 01-2 2H6a2 2 0 01-2-2v-5m16 0h-2.586a1 1 0 00-.707.293l-2.414 2.414a1 1 0 01-.707.293h-3.172a1 1 0 01-.707-.293l-2.414-2.414A1 1 0 006.586 13H4"/></svg>
-        <p class="text-sm text-mist/40">No causation data found for <strong class="text-white">${entity.label}</strong>.</p>
-        <p class="text-xs text-mist/30">Try ingesting news articles or running a crawl first.</p>
-      </div>
-    `;
-    return;
-  }
-
-  // Render header
-  let html = `
-    <div class="flex items-center gap-3 mb-6">
-      <span class="inline-block h-4 w-4 rounded-md ${entity.type === "institution" ? "bg-[#7c6aef]" : "bg-[#22c993]"}"></span>
-      <h3 class="font-display text-xl text-white">${entity.label}</h3>
-      <span class="font-mono text-[10px] uppercase tracking-[0.2em] text-mist/40">${entity.type}</span>
+  target.innerHTML = metrics.map((metric) => `
+    <div class="cortex-card rounded-xl p-3 text-center">
+      <p class="text-[10px] uppercase text-mist/40">${metric.label}</p>
+      <p class="mt-1 font-display text-2xl ${metric.color}">${metric.value}</p>
     </div>
+  `).join("");
+}
 
-    <!-- Flow Direction Indicator -->
-    <div class="flex items-center gap-2 mb-5 text-[10px] text-mist/30">
-      <span>EVENT</span>
-      <svg class="h-3 w-3" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 5l7 7-7 7"/></svg>
-      <span>IMPACT</span>
-      <svg class="h-3 w-3" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 5l7 7-7 7"/></svg>
-      <span>SIGNAL</span>
-      <svg class="h-3 w-3" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 5l7 7-7 7"/></svg>
-      <span>ALERT</span>
+function renderTimeline(data) {
+  const target = container.querySelector("#timelineContent");
+  const sections = [
+    {
+      title: "Events",
+      items: (data.events || []).map((event) => ({
+        id: event.id,
+        label: event.summary || event.type,
+        meta: `${event.type}${event.month_id ? ` · ${event.month_id}` : ""}`,
+        body: event.article_title || event.article_source || "Graph event",
+        drawer: renderJsonDrawer(event),
+      })),
+    },
+    {
+      title: "Risk Signals",
+      items: (data.risks || []).map((risk) => ({
+        id: risk.id,
+        label: risk.type,
+        meta: `${risk.severity} · ${risk.month_id || risk.time || "undated"}`,
+        body: risk.rationale || "No rationale recorded.",
+        drawer: renderJsonDrawer(risk),
+      })),
+    },
+    {
+      title: "Articles",
+      items: (data.articles || []).map((article) => ({
+        id: article.id,
+        label: article.title,
+        meta: `${article.source || "source unknown"}${article.published_at ? ` · ${article.published_at}` : ""}`,
+        body: article.url || "Stored article node",
+        drawer: renderJsonDrawer(article),
+      })),
+    },
+  ];
+
+  target.innerHTML = `
+    <div class="space-y-5">
+      <div class="flex items-center gap-3">
+        <span class="inline-block h-3 w-3 rounded-sm bg-cyan"></span>
+        <h3 class="font-display text-xl text-white">${data.entity?.label || "Entity"}</h3>
+        <span class="font-mono text-[10px] uppercase tracking-[0.18em] text-mist/40">${data.entity?.role || data.entity?.type || "entity"}</span>
+      </div>
+      ${sections.map((section) => renderLane(section)).join("")}
+      ${renderLinks(data.chain || [])}
     </div>
   `;
 
-  // Render swim lanes
-  for (const laneDef of LANES) {
-    const items = laneData[laneDef.key] || [];
-    const colors = LANE_COLORS[laneDef.lane];
-
-    html += `
-      <div class="causation-lane">
-        <div class="flex items-start gap-4">
-          <div class="causation-lane-label pt-2 flex-shrink-0">
-            <span class="flex items-center gap-1.5">
-              <span class="h-2 w-2 rounded-full" style="background:${laneDef.color}"></span>
-              ${laneDef.label}
-            </span>
-            <span class="block mt-1 text-[10px] text-mist/30">${items.length} item${items.length !== 1 ? "s" : ""}</span>
-          </div>
-          <div class="flex-1 overflow-x-auto scrollbar-thin">
-            <div class="flex gap-3 pb-2 min-w-min">
-              ${items.length
-                ? items.map((item) => renderTimelineCard(item, laneDef.lane)).join("")
-                : `<div class="flex items-center px-4 py-3 text-xs text-mist/30 italic">No ${laneDef.label.toLowerCase()} for this entity.</div>`
-              }
-            </div>
-          </div>
-        </div>
-      </div>
-    `;
-  }
-
-  // SVG connector overlay placeholder
-  html += `<div id="connectorOverlay" class="relative mt-2"></div>`;
-
-  flow.innerHTML = html;
-
-  // Wire card clicks to open drawer
-  flow.querySelectorAll(".timeline-card").forEach((card) => {
-    card.addEventListener("click", () => {
-      const cardId = card.dataset.cardId;
-      const lane = card.dataset.lane;
-      const allItems = [...(data.events || []), ...(data.impacts || []), ...(data.signals || []), ...(data.alerts || [])];
-      const item = allItems.find((i) => i.id === cardId);
-      if (item) {
-        openDrawer(`${lane.charAt(0).toUpperCase() + lane.slice(1)} Detail`, renderDetailDrawer(item, lane, data));
+  target.querySelectorAll("[data-drawer-section]").forEach((button) => {
+    button.addEventListener("click", () => {
+      const section = button.dataset.drawerSection;
+      const itemId = button.dataset.itemId;
+      const matchedSection = sections.find((entry) => entry.title === section);
+      const matchedItem = matchedSection?.items.find((item) => item.id === itemId);
+      if (matchedItem) {
+        openDrawer(matchedItem.label, matchedItem.drawer);
       }
     });
   });
-
-  renderConnectors(data);
 }
 
-function renderDetailDrawer(item, lane, chainData) {
-  let html = `<div class="space-y-4">`;
-  html += `<pre class="rounded-xl bg-night/80 p-3 text-[11px] leading-5 text-mist/60 overflow-x-auto max-h-64 scrollbar-thin">${JSON.stringify(item, null, 2)}</pre>`;
-
-  // Show linked items
-  if (item.source_event_id) {
-    const event = chainData.events.find((e) => e.id === item.source_event_id);
-    if (event) {
-      html += `
-        <div class="rounded-xl bg-flare/5 border border-flare/15 p-3">
-          <p class="font-mono text-[10px] uppercase tracking-[0.2em] text-flare/60 mb-1">Source Event</p>
-          <p class="text-sm text-white">${event.title}</p>
-          <p class="text-xs text-mist/40 mt-1">${event.source} &middot; ${event.date}</p>
-        </div>
-      `;
-    }
-  }
-
-  if (lane === "alert" && item.borrower) {
-    html += `
-      <button class="cortex-action px-4 py-2 font-mono text-[10px] uppercase tracking-[0.18em] text-cyan w-full" onclick="location.hash='#/graph'">View in Graph</button>
-    `;
-  }
-
-  html += `</div>`;
-  return html;
-}
-
-function renderConnectors(data) {
-  const overlay = container?.querySelector("#connectorOverlay");
-  if (!overlay) return;
-
-  // Build a simple text-based connection summary instead of SVG
-  // (SVG positioning across scrollable lanes is complex — text summary is more reliable)
-  const connections = [];
-
-  for (const chain of (data.chain || [])) {
-    connections.push(chain);
-  }
-
-  if (connections.length) {
-    overlay.innerHTML = `
-      <div class="cortex-card rounded-xl p-3 mt-2">
-        <p class="font-mono text-[10px] uppercase tracking-[0.2em] text-mist/40 mb-2">Causation Links (${connections.length})</p>
-        <div class="grid gap-1 max-h-32 overflow-y-auto scrollbar-thin">
-          ${connections.slice(0, 20).map((c) => `
-            <div class="flex items-center gap-2 text-[11px] text-mist/50">
-              <span class="text-white truncate max-w-[120px]" title="${c.from}">${c.from}</span>
-              <svg class="h-3 w-3 flex-shrink-0 text-cyan/50" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 5l7 7-7 7"/></svg>
-              <span class="font-mono text-[9px] text-mist/30">${c.relationship}</span>
-              <svg class="h-3 w-3 flex-shrink-0 text-cyan/50" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 5l7 7-7 7"/></svg>
-              <span class="text-white truncate max-w-[120px]" title="${c.to}">${c.to}</span>
-            </div>
-          `).join("")}
-          ${connections.length > 20 ? `<p class="text-[10px] text-mist/30">…and ${connections.length - 20} more</p>` : ""}
-        </div>
+function renderLane(section) {
+  return `
+    <div>
+      <div class="mb-3 flex items-center gap-2">
+        <span class="inline-block h-2.5 w-2.5 rounded-full bg-flare"></span>
+        <p class="font-mono text-[10px] uppercase tracking-[0.22em] text-mist/45">${section.title}</p>
       </div>
-    `;
-  }
+      <div class="flex gap-3 overflow-x-auto pb-2 scrollbar-thin">
+        ${section.items.length ? section.items.map((item) => `
+          <button type="button" class="min-w-[250px] rounded-xl bg-night/45 p-4 text-left hover:bg-night/60" data-drawer-section="${section.title}" data-item-id="${item.id}">
+            <p class="text-sm text-white">${item.label}</p>
+            <p class="mt-1 text-[10px] uppercase tracking-[0.16em] text-mist/40">${item.meta}</p>
+            <p class="mt-3 line-clamp-3 text-xs leading-5 text-mist/60">${item.body}</p>
+          </button>
+        `).join("") : `<div class="rounded-xl bg-night/35 px-4 py-3 text-sm text-mist/45">No ${section.title.toLowerCase()} linked to this entity.</div>`}
+      </div>
+    </div>
+  `;
 }
 
-function renderChainSummary(data) {
-  const summaryEl = container.querySelector("#chainSummary");
-  const metricsEl = container.querySelector("#chainMetrics");
-  summaryEl.classList.remove("hidden");
+function renderLinks(links) {
+  if (!links.length) {
+    return `<div class="rounded-xl bg-night/35 p-4 text-sm text-mist/45">No explicit causation links available.</div>`;
+  }
 
-  const metrics = [
-    { label: "Events", value: data.events?.length || 0, color: "text-flare" },
-    { label: "Impacts", value: data.impacts?.length || 0, color: "text-[#4a9af5]" },
-    { label: "Signals", value: data.signals?.length || 0, color: "text-acid" },
-    { label: "Alerts", value: data.alerts?.length || 0, color: "text-[#ff4d6d]" },
-  ];
-
-  metricsEl.innerHTML = metrics.map((m) => `
-    <div class="cortex-card rounded-xl p-3 text-center">
-      <p class="text-[10px] uppercase text-mist/40">${m.label}</p>
-      <p class="font-display text-2xl ${m.color} mt-1">${m.value}</p>
+  return `
+    <div class="rounded-xl bg-night/35 p-4">
+      <p class="mb-3 font-mono text-[10px] uppercase tracking-[0.2em] text-mist/45">Graph Links</p>
+      <div class="grid gap-2">
+        ${links.slice(0, 16).map((link) => `
+          <div class="flex items-center gap-2 text-xs text-mist/60">
+            <span class="truncate text-white/85">${link.from}</span>
+            <span class="rounded-full bg-white/[0.04] px-2 py-0.5 font-mono text-[9px] uppercase tracking-[0.14em] text-mist/45">${link.relationship}</span>
+            <span class="truncate text-white/85">${link.to}</span>
+          </div>
+        `).join("")}
+      </div>
     </div>
-  `).join("");
+  `;
+}
+
+function renderJsonDrawer(payload) {
+  return `<pre class="max-h-[28rem] overflow-auto rounded-xl bg-night/80 p-3 text-[11px] leading-5 text-mist/60">${escapeHtml(JSON.stringify(payload, null, 2))}</pre>`;
+}
+
+function escapeHtml(value) {
+  return value
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;");
 }

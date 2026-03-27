@@ -314,16 +314,38 @@ export async function clickLink(page, linkText) {
       return false;
     }
 
-    const href = await link.getAttribute("href").catch(() => "(unknown)");
-    crawlDebug("scraper", `clickLink: found visible link, href=${href}`);
+    const startUrl = page.url();
+    const href = await link.getAttribute("href").catch(() => null);
+    const resolvedHref = href ? new URL(href, startUrl).href : null;
+    crawlDebug("scraper", `clickLink: found visible link, href=${href || "(unknown)"}`);
 
     await Promise.all([
       page.waitForNavigation({ waitUntil: "domcontentloaded", timeout: 15000 }).catch(() => {}),
       link.click(),
     ]);
     await page.waitForTimeout(1000);
-    crawlLog("scraper", `clickLink SUCCESS — now on: ${page.url()}`);
-    return true;
+
+    let finalUrl = page.url();
+    if (resolvedHref && finalUrl === startUrl && resolvedHref !== startUrl) {
+      crawlWarn("scraper", `clickLink: click did not navigate, falling back to direct navigation: ${resolvedHref}`);
+      const navOk = await navigateTo(page, resolvedHref);
+      if (!navOk) {
+        crawlWarn("scraper", `clickLink: fallback navigation failed for "${linkText}"`);
+        return false;
+      }
+      finalUrl = page.url();
+    }
+
+    if (finalUrl === startUrl) {
+      crawlWarn("scraper", `clickLink: page URL unchanged after clicking "${linkText}"`, {
+        startUrl,
+        resolvedHref,
+      });
+      return false;
+    }
+
+    crawlLog("scraper", `clickLink SUCCESS — now on: ${finalUrl}`);
+    return finalUrl;
   } catch (err) {
     crawlError("scraper", `clickLink FAILED for "${linkText}"`, { message: err.message });
     console.log(`[scraper] Click failed for "${linkText}": ${err.message}`);
