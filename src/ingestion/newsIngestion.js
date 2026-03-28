@@ -2,10 +2,10 @@ import { v4 as uuidv4 } from "uuid";
 import fs from "fs";
 import path from "path";
 import * as lancedb from "@lancedb/lancedb";
-import { PATHS, EMBEDDING, RISK } from "../utils/config.js";
+import { PATHS, EMBEDDING, RISK, slugify } from "../utils/config.js";
 import { query, initGraph } from "../graph/graphClient.js";
 import { embed } from "./embeddingClient.js";
-import { extractEntities, getLastAnalysis } from "./entityExtractor.js";
+import { extractEntities } from "./entityExtractor.js";
 import {
   buildArticleCompanyId,
   buildArticlePersonId,
@@ -16,10 +16,10 @@ import { assessArticleImpacts } from "./impactAnalyzer.js";
 
 // ── LLM debug logger ──
 const LLM_LOG_DIR = path.join(PATHS.root, "log");
+fs.mkdirSync(LLM_LOG_DIR, { recursive: true });
 function llmLog(eventId, label, data) {
   const date = new Date().toISOString().slice(0, 10);
   const filePath = path.join(LLM_LOG_DIR, `llm_log_${date}.log`);
-  if (!fs.existsSync(LLM_LOG_DIR)) fs.mkdirSync(LLM_LOG_DIR, { recursive: true });
   const line = `${new Date().toISOString()} [${eventId}] [${label}]\n${JSON.stringify(data, null, 2)}\n\n`;
   fs.appendFileSync(filePath, line, "utf-8");
 }
@@ -30,10 +30,6 @@ let newsTable = null;
 
 function normalizeEntityName(name) {
   return (name || "").trim().toLowerCase();
-}
-
-function slugifyValue(value = "") {
-  return value.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 40);
 }
 
 function dedupeParticipants(participants = []) {
@@ -420,8 +416,8 @@ export async function ingestNews(article) {
   }
 
   // 3. Extract entities via unified LLM analysis (also computes sentiment + impacts)
-  const matchedBorrowers = await extractEntities(fullText);
-  const analysis = getLastAnalysis();
+  const analysis = await extractEntities(fullText);
+  const matchedBorrowers = analysis.matchedBorrowers;
   const sentimentScore = article.sentiment_score ?? analysis?.sentiment?.score ?? RISK.defaultSentiment;
   console.log(
     `[ingest] Matched ${matchedBorrowers.length} borrower(s):`,
@@ -536,7 +532,7 @@ export async function ingestNews(article) {
     }
 
     const actionKey = (action.action_key || `action_${index + 1}`).trim();
-    const actionId = `act-${eventId}-${slugifyValue(actionKey || String(index + 1))}`;
+    const actionId = `act-${eventId}-${slugify(actionKey || String(index + 1)).slice(0, 40)}`;
     const entityMeta = buildNodeEntityMeta(participants, article.title);
     actionContexts.set(actionKey, {
       actionId,
@@ -630,7 +626,7 @@ export async function ingestNews(article) {
     await createArticleConsequence(impact, article.date, eventId);
 
     for (const bank of exposedBanks) {
-      const institutionId = `inst-${bank.bank.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "")}`;
+      const institutionId = `inst-${slugify(bank.bank)}`;
       await query(
         `MATCH (i:ImpactAssessment {impact_id: $impactId}),
                (n:Institution {institution_id: $institutionId})

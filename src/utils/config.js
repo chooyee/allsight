@@ -50,3 +50,8 @@ export function slugify(name) {
     .replace(/[^a-z0-9]+/g, "-")
     .replace(/^-|-$/g, "");
 }
+
+/** Convert a slug back to a title-cased display name. */
+export function deslugify(slug) {
+  return slug.replace(/-/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
+}
