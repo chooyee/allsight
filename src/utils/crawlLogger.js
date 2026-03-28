@@ -5,11 +5,7 @@ import { PATHS } from "./config.js";
 const LOG_DIR = path.join(PATHS.root, "log");
 const LOG_PREFIX = "[NEWS-SCRAPING-FLOW]";
 
-function ensureLogDir() {
-  if (!fs.existsSync(LOG_DIR)) {
-    fs.mkdirSync(LOG_DIR, { recursive: true });
-  }
-}
+fs.mkdirSync(LOG_DIR, { recursive: true });
 
 function getLogFilePath() {
   const date = new Date().toISOString().slice(0, 10);
@@ -31,7 +27,6 @@ function formatMessage(level, tag, message, data) {
 }
 
 function writeLine(line) {
-  ensureLogDir();
   const filePath = getLogFilePath();
   fs.appendFileSync(filePath, line + "\n\n", "utf-8");
 }

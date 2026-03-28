@@ -166,11 +166,15 @@ export function appendNewsSignal(bankName, borrowerName, signal) {
     `${borrowerSlug}.md`
   );
 
-  if (!fs.existsSync(filePath)) return null;
+  let content;
+  try {
+    content = fs.readFileSync(filePath, "utf-8");
+  } catch (err) {
+    if (err.code === "ENOENT") return null;
+    throw err;
+  }
 
-  const { meta, body } = parseFrontmatter(
-    fs.readFileSync(filePath, "utf-8")
-  );
+  const { meta, body } = parseFrontmatter(content);
   meta.last_updated = new Date().toISOString().slice(0, 10);
 
   const signalLine = `- ${signal.date} — ${signal.summary}`;
@@ -197,10 +201,14 @@ export function appendNewsSignal(bankName, borrowerName, signal) {
 
 /** Update frontmatter fields on any vault markdown file. Preserves body. */
 function updateFileMeta(filePath, partialMeta) {
-  if (!fs.existsSync(filePath)) return null;
-  const { meta, body } = parseFrontmatter(
-    fs.readFileSync(filePath, "utf-8")
-  );
+  let content;
+  try {
+    content = fs.readFileSync(filePath, "utf-8");
+  } catch (err) {
+    if (err.code === "ENOENT") return null;
+    throw err;
+  }
+  const { meta, body } = parseFrontmatter(content);
   Object.assign(meta, partialMeta, {
     last_updated: new Date().toISOString().slice(0, 10),
   });
@@ -246,9 +254,13 @@ export function updatePillar3Meta(bankName, partialMeta) {
 
 /** Delete a single vault file. Returns true if deleted, false if not found. */
 function deleteFile(filePath) {
-  if (!fs.existsSync(filePath)) return false;
-  fs.unlinkSync(filePath);
-  return true;
+  try {
+    fs.unlinkSync(filePath);
+    return true;
+  } catch (err) {
+    if (err.code === "ENOENT") return false;
+    throw err;
+  }
 }
 
 /** Delete a borrower dossier. */
@@ -285,7 +297,11 @@ export function deleteAlert(bankName, alertFilename) {
 /** Delete an entire bank vault directory and all its contents. */
 export function deleteBankVault(bankName) {
   const bankDir = path.join(PATHS.banks, slugify(bankName));
-  if (!fs.existsSync(bankDir)) return false;
-  fs.rmSync(bankDir, { recursive: true });
-  return true;
+  try {
+    fs.rmSync(bankDir, { recursive: true });
+    return true;
+  } catch (err) {
+    if (err.code === "ENOENT") return false;
+    throw err;
+  }
 }

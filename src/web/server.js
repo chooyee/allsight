@@ -20,13 +20,6 @@ dotenv.config();
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const publicDir = path.resolve(__dirname, "../../public");
 
-export function createApp() {
-  const app = express();
-
-  app.use(express.json({ limit: "1mb" }));
-  app.use(express.urlencoded({ extended: true }));
-  app.use(express.static(publicDir));
-
 function normalizeBootstrapPayload(payload) {
   return {
     bank_name: payload.bank_name,
@@ -57,6 +50,13 @@ function validateBootstrapPayload(payload) {
   }
   return null;
 }
+
+export function createApp() {
+  const app = express();
+
+  app.use(express.json({ limit: "1mb" }));
+  app.use(express.urlencoded({ extended: true }));
+  app.use(express.static(publicDir));
 
   app.use("/api-docs", swaggerUi.serve, swaggerUi.setup(swaggerSpec));
 
